@@ -20,7 +20,12 @@ export function Cover({
   const parsed = parseBookName(name);
   const palette = coverPalette(parsed.seed);
   const word = coverWord(parsed.title);
-  const size = fontSize ?? Math.max(10, Math.round(width * 0.32));
+  const baseSize = fontSize ?? Math.max(10, Math.round(width * 0.32));
+  // 首个单词必须完整放下（「Advice」在 44px 封面上按默认字号会被拆成两行）：
+  // 按词长反推上限字号——拉丁字母约按 0.58em/字、汉字按 1em/字估宽。
+  const perChar = /[\u2e80-\uffff]/.test(word) ? 1 : 0.58;
+  const fitSize = Math.floor((width - 12) / Math.max(1, word.length) / perChar);
+  const size = Math.max(8, Math.min(baseSize, fitSize || baseSize));
   return (
     <span
       className="cover"

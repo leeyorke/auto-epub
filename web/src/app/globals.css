@@ -833,6 +833,7 @@ button {
   gap: var(--s-3);
 }
 .task-row {
+  position: relative;
   display: flex;
   gap: var(--s-4);
   align-items: center;
@@ -1160,6 +1161,7 @@ button {
 
 /* ── 供应商卡（§8.2）── */
 .provider-card {
+  position: relative;
   padding: var(--s-5) var(--s-6);
   margin-bottom: var(--s-3);
 }
@@ -1406,6 +1408,7 @@ button {
   margin-bottom: var(--s-8);
 }
 .book-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--s-4);
@@ -1667,6 +1670,13 @@ button {
 .pop-wrap {
   position: relative;
   display: inline-flex;
+}
+/* 菜单/气泡打开时所在行整体提层：行入场动画 transform 形成堆叠上下文，
+   不提层时后续兄弟行卡片会盖住行内绝对定位的菜单（Overlays.useRaiseRowOnOpen）。 */
+.task-row.menu-open,
+.book-row.menu-open,
+.provider-card.menu-open {
+  z-index: 60;
 }
 .popover {
   position: absolute;

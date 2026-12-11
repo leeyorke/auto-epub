@@ -1,7 +1,23 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Ellipsis } from "lucide-react";
+
+/**
+ * 菜单/气泡打开时把所在行（.task-row/.book-row/卡片）整体提层（.menu-open）。
+ * 行元素带入场动画 transform 会形成堆叠上下文，后续兄弟行会盖住先行里
+ * 绝对定位的菜单——只靠菜单自身 z-index 救不回来，必须抬祖先行。
+ */
+function useRaiseRowOnOpen(ref: RefObject<HTMLElement | null>, open: boolean) {
+  useEffect(() => {
+    if (!open) return;
+    const row = ref.current?.closest(".task-row, .book-row, .provider-card") as HTMLElement | null;
+    row?.classList.add("menu-open");
+    return () => {
+      row?.classList.remove("menu-open");
+    };
+  }, [open, ref]);
+}
 
 /**
  * 按钮旁确认弹层（DESIGN §5.7 Popover）：破坏性操作（删除/清除缓存/取消）
@@ -34,6 +50,7 @@ export function ConfirmPopover({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  useRaiseRowOnOpen(wrapRef, open);
 
   useEffect(() => {
     if (!open) return;
@@ -116,8 +133,10 @@ export function ConfirmBubble({
   onConfirm: () => void | Promise<void>;
   onClose: () => void;
 }) {
+  const bubbleRef = useRef<HTMLSpanElement>(null);
+  useRaiseRowOnOpen(bubbleRef, true);
   return (
-    <span className="popover" role="dialog" aria-label={message}>
+    <span ref={bubbleRef} className="popover" role="dialog" aria-label={message}>
       <span className="popover-text" style={{ display: "block" }}>
         {message}
       </span>
@@ -162,6 +181,7 @@ export function DropdownMenu({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  useRaiseRowOnOpen(wrapRef, open);
 
   useEffect(() => {
     if (!open) return;
