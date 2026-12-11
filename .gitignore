@@ -168,3 +168,11 @@ cython_debug/
 .epub_translation_logs/
 
 .claude/
+
+# Next.js 前端（web/）
+web/node_modules/
+web/.next/
+web/*.tsbuildinfo
+# 例外：上面第 17 行的通用 lib/ 会误伤前端源码目录，这三行把它放回来
+!web/src/lib/
+!web/src/lib/**

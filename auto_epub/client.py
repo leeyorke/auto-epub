@@ -2,13 +2,15 @@
 Agent 客户端 - 使用 Toolsets 方式
 """
 
+from typing import Optional
+
 from openai import AsyncOpenAI
 from pydantic_ai import Agent
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from .agent_tools import EpubContext, epub_toolset
-from .config import get_model_provider
+from .config import ModelProviderConfig, get_model_provider
 from .settings import (
     AGENT_SYSTEM_PROMPT,
     CHUNK_SYSTEM_PROMPT,
@@ -22,14 +24,19 @@ from .settings import (
 from .translator import EpubTranslator
 
 
-def _build_model() -> OpenAIChatModel:
+def _build_model(
+    provider: Optional[ModelProviderConfig] = None,
+) -> OpenAIChatModel:
     """两个 Agent 共用的模型配置（同一供应商、同一套 token 预算）
 
     单独抽出来是为了保证块级 Agent 和工具型 Agent 的 max_tokens / temperature
     完全一致：INPUT_MAX_TOKENS 的余量推导（见 settings.py）建立在
     OUTPUT_MAX_TOKENS 上，两边配置一旦漂移，块级译文会被静默截断。
+
+    `provider` 为 None 时走 `~/.auto-epub/.env`（CLI 历史行为）；Web 任务按档案
+    注入时传它进来，两边 Agent 共用同一份配置、不许中途漂移。
     """
-    model_provider = get_model_provider()
+    model_provider = get_model_provider(provider)
 
     model_settings = OpenAIChatModelSettings(
         temperature=TEMPERATURE,
@@ -67,7 +74,10 @@ def _build_model() -> OpenAIChatModel:
     )
 
 
-def create_epub_agent(target_language: str) -> Agent[EpubContext, str]:
+def create_epub_agent(
+    target_language: str,
+    provider: Optional[ModelProviderConfig] = None,
+) -> Agent[EpubContext, str]:
     """
     创建工具型 Agent（目录与图片阶段专用）
 
@@ -82,7 +92,7 @@ def create_epub_agent(target_language: str) -> Agent[EpubContext, str]:
         配置好的 Agent
     """
     return Agent(
-        _build_model(),
+        _build_model(provider),
         name="epub_translator",
         system_prompt=AGENT_SYSTEM_PROMPT.format(target_language=target_language),
         deps_type=EpubContext,
@@ -91,7 +101,10 @@ def create_epub_agent(target_language: str) -> Agent[EpubContext, str]:
     )
 
 
-def create_chunk_agent(target_language: str) -> Agent[None, str]:
+def create_chunk_agent(
+    target_language: str,
+    provider: Optional[ModelProviderConfig] = None,
+) -> Agent[None, str]:
     """
     创建块级翻译 Agent：一块原文进，一块译文出，**没有任何工具**
 
@@ -112,7 +125,7 @@ def create_chunk_agent(target_language: str) -> Agent[None, str]:
         配置好的无工具 Agent
     """
     return Agent(
-        _build_model(),
+        _build_model(provider),
         name="chunk_translator",
         system_prompt=CHUNK_SYSTEM_PROMPT.format(target_language=target_language),
         output_type=str,
@@ -121,7 +134,9 @@ def create_chunk_agent(target_language: str) -> Agent[None, str]:
 
 
 def create_translator(
-    target_language: str, cache_enabled: bool = ENABLE_CACHE
+    target_language: str,
+    cache_enabled: bool = ENABLE_CACHE,
+    provider: Optional[ModelProviderConfig] = None,
 ) -> EpubTranslator:
     """
     创建 EPUB 翻译器
@@ -129,12 +144,15 @@ def create_translator(
     Args:
         target_language: 目标语言代码
         cache_enabled: 是否启用缓存
+        provider: 模型供应商配置；None 时读 `~/.auto-epub/.env`（CLI 行为）。
+            Web 任务按所选档案传入，两个 Agent 共用同一份。
 
     Returns:
         EpubTranslator 实例
     """
     return EpubTranslator(
-        agent=create_epub_agent(target_language),
-        chunk_agent=create_chunk_agent(target_language),
+        agent=create_epub_agent(target_language, provider=provider),
+        chunk_agent=create_chunk_agent(target_language, provider=provider),
         cache_enabled=cache_enabled,
+        provider=provider,
     )

@@ -53,6 +53,20 @@ class TestInit:
         assert first is fake_agent and second is fake_agent
         factory.assert_called_once_with("zh")
 
+    def test_lazy_chunk_agent_uses_stored_provider(self):
+        """Web 路径（provider 已注入）懒建的块 Agent 必须用同一供应商。"""
+        from auto_epub.config import ModelProviderConfig
+
+        provider = ModelProviderConfig(
+            base_url="https://api.example.com/v1", api_key="k", model="m"
+        )
+        t = EpubTranslator(agent=Mock(), cache_enabled=False, provider=provider)
+        with patch(
+            "auto_epub.client.create_chunk_agent", return_value=object()
+        ) as factory:
+            t._resolve_chunk_agent("zh")
+        factory.assert_called_once_with("zh", provider=provider)
+
 
 class TestPendingChapters:
     def test_excludes_completed(self):

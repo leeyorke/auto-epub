@@ -10,10 +10,13 @@ __author__ = "leeyorke"
 
 from .agent_tools import EpubContext, epub_toolset
 from .client import create_chunk_agent, create_epub_agent, create_translator
+from .config import ModelProviderConfig
 from .logger import ConsoleLevel, set_console_level
 from .models import (
     ChapterTranslation,
     ImageTranslationResult,
+    ProgressCallback,
+    ProgressEvent,
     TranslationProgress,
     TranslationResult,
 )
@@ -28,6 +31,9 @@ __all__ = [
     "EpubContext",
     "ConsoleLevel",
     "set_console_level",
+    "ModelProviderConfig",
+    "ProgressEvent",
+    "ProgressCallback",
     "TranslationResult",
     "ImageTranslationResult",
     "TranslationProgress",

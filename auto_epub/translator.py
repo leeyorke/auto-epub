@@ -2,6 +2,7 @@
 EPUB 翻译器 - 章节循环由 Python 编排，块级翻译走无工具 Agent
 """
 
+import asyncio
 from pathlib import Path
 from typing import Optional, Union
 
@@ -18,9 +19,10 @@ from .agent_tools import (
 )
 from .cache_manager import CacheManager
 from .chunk_translator import LEAKED_TOOL_CALL_MARKERS, translate_chapter_chunks
+from .config import ModelProviderConfig
 from .epub_tools import EpubTools
 from .logger import ConsoleLevel, get_logger, init_logger
-from .models import TranslationProgress
+from .models import ProgressCallback, ProgressEvent, TranslationProgress
 from .settings import MAX_CHAPTER_RETRIES, MAX_CHUNK_RETRIES, MAX_REQUESTS
 
 
@@ -36,6 +38,7 @@ class EpubTranslator:
         agent: Agent[EpubContext, str],
         chunk_agent: Optional[Agent[None, str]] = None,
         cache_enabled: bool = True,
+        provider: Optional[ModelProviderConfig] = None,
     ):
         """
         Args:
@@ -43,10 +46,13 @@ class EpubTranslator:
             chunk_agent: 无工具的块级翻译 Agent；为 None 时在 translate_epub
                 里按目标语言现建一个（兼容 EpubTranslator(agent=...) 的旧写法）
             cache_enabled: 是否启用缓存
+            provider: 懒建 chunk_agent 时用的供应商配置（Web 按档案注入时传入，
+                与已建好的 epub_agent 共用同一份；None 时懒建走 .env）
         """
         self.agent = agent
         self.chunk_agent = chunk_agent
         self.cache_manager = CacheManager() if cache_enabled else None
+        self.provider = provider
 
     def _resolve_chunk_agent(self, target_language: str) -> Agent[None, str]:
         """拿到块级 Agent，调用方没给就现建一个
@@ -57,8 +63,25 @@ class EpubTranslator:
         if self.chunk_agent is None:
             from .client import create_chunk_agent
 
-            self.chunk_agent = create_chunk_agent(target_language)
+            if self.provider is not None:
+                self.chunk_agent = create_chunk_agent(
+                    target_language, provider=self.provider
+                )
+            else:
+                self.chunk_agent = create_chunk_agent(target_language)
         return self.chunk_agent
+
+    @staticmethod
+    def _emit_progress(
+        callback: Optional[ProgressCallback], event_type: str, **payload
+    ) -> None:
+        """发一条进度事件；没回调就跳过，回调炸了只记一行日志，绝不中断翻译。"""
+        if callback is None:
+            return
+        try:
+            callback(ProgressEvent(type=event_type, payload=payload))
+        except Exception as e:
+            get_logger().info(f"进度回调失败（不影响翻译）: {type(e).__name__}: {e}")
 
     async def translate_epub(
         self,
@@ -68,6 +91,8 @@ class EpubTranslator:
         translate_toc: bool = True,
         resume: bool = True,
         console_level: Optional[Union[int, ConsoleLevel]] = None,
+        output_file: Optional[str] = None,
+        progress_callback: Optional[ProgressCallback] = None,
     ) -> str:
         """
         翻译整个 EPUB 文件
@@ -79,6 +104,10 @@ class EpubTranslator:
             translate_toc: 是否翻译目录
             resume: 是否支持断点续传
             console_level: 控制台详细程度（None 表示沿用模块级默认）
+            output_file: 输出文件路径（None 表示按历史规则写到源文件同目录的
+                `{stem}({语言}).epub`；Web 任务用它把译本收口到统一 outputs 目录）
+            progress_callback: 可选进度回调（WebUI 用，CLI 不传）；每块每次尝试、
+                每章起止、目录/图片阶段切换与收尾各发一条事件，回调异常不影响翻译
 
         Returns:
             输出文件路径
@@ -150,8 +179,10 @@ class EpubTranslator:
         if resume and cache_key:
             self._restore_cached_chapters(ctx, progress, cache_key)
 
-        # 6. 生成输出路径
-        output_file = self._generate_output_path(input_file, target_language)
+        # 6. 生成输出路径（调用方显式给了就用它的，CLI 不给则维持同目录规则）
+        output_file = output_file or self._generate_output_path(
+            input_file, target_language
+        )
 
         chunk_agent = self._resolve_chunk_agent(target_language)
         self.logger.console("🤖 启动翻译...")
@@ -161,24 +192,44 @@ class EpubTranslator:
         pending = self._pending_chapters(ctx, progress)
         if not pending:
             self.logger.console("所有章节均已翻译，直接生成文件")
+        self._emit_progress(
+            progress_callback,
+            "job_started",
+            total_chapters=len(ctx.chapters),
+            source_lang=source_lang,
+            target_lang=target_language,
+            pending_chapters=len(pending),
+        )
 
         for position, (index, chapter) in enumerate(pending, 1):
             title = chapter.get_name() or chapter.get_id()
             self.logger.console(f"[{position}/{len(pending)}] 章节 {index}: {title}")
-            ok = await self._translate_chapter_with_retry(ctx, chunk_agent, index)
+            self._emit_progress(
+                progress_callback,
+                "chapter_started",
+                index=index,
+                title=title,
+                position=position,
+                pending_total=len(pending),
+            )
+            ok = await self._translate_chapter_with_retry(
+                ctx, chunk_agent, index, progress_callback
+            )
             if not ok:
                 self._mark_failed(ctx, chapter.get_id())  # type: ignore
 
         # 8. 目录翻译
         if translate_toc:
+            self._emit_progress(progress_callback, "stage_started", stage="toc")
             await self._run_toc_translation(ctx)
 
         # 9. 图片翻译
         if translate_images:
+            self._emit_progress(progress_callback, "stage_started", stage="images")
             await self._run_image_translation(ctx)
 
         # 10. 由 Python 收尾写盘，不依赖 Agent 是否记得调用
-        return self._finalize_and_report(ctx, output_file)
+        return self._finalize_and_report(ctx, output_file, progress_callback)
 
     def _restore_cached_chapters(
         self, ctx: EpubContext, progress: TranslationProgress, cache_key: str
@@ -248,7 +299,11 @@ class EpubTranslator:
         return result  # type: ignore[return-value]
 
     async def _translate_chapter_with_retry(
-        self, ctx: EpubContext, chunk_agent: Agent[None, str], chapter_index: int
+        self,
+        ctx: EpubContext,
+        chunk_agent: Agent[None, str],
+        chapter_index: int,
+        progress_callback: Optional[ProgressCallback] = None,
     ) -> bool:
         """逐块翻译一个章节并保存。返回是否完整保存
 
@@ -266,8 +321,21 @@ class EpubTranslator:
         total = ctx.prepare_chapter(chapter_index)
         if total == 0:
             logger.error(f"章节 {chapter_index} 内容为空，跳过")
+            self._emit_progress(
+                progress_callback,
+                "chapter_done",
+                index=chapter_index,
+                title=title,
+                ok=False,
+                reason="章节内容为空",
+                passed_chunks=0,
+                total_chunks=0,
+            )
             return False
         logger.console(f"切分为 {total} 块")
+
+        last_passed = 0
+        last_reason = ""
 
         for attempt in range(1, MAX_CHAPTER_RETRIES + 2):
             if attempt > 1:
@@ -279,12 +347,24 @@ class EpubTranslator:
                     ctx.chunk_translations.get(chapter_index, {}).pop(index, None)
 
             passed, total = await translate_chapter_chunks(
-                chunk_agent, ctx, chapter_index, total
+                chunk_agent, ctx, chapter_index, total, progress_callback
             )
+            last_passed = passed
             ok, reason = finalize_chapter(ctx, chapter_index)
+            last_reason = reason
             if ok:
                 logger.info(
                     f"章节 {chapter_index} 第 {attempt} 次尝试保存成功（{reason}）"
+                )
+                self._emit_progress(
+                    progress_callback,
+                    "chapter_done",
+                    index=chapter_index,
+                    title=title,
+                    ok=True,
+                    reason=reason,
+                    passed_chunks=passed,
+                    total_chunks=total,
                 )
                 return True
 
@@ -307,6 +387,16 @@ class EpubTranslator:
 
         logger.json_line(
             {"event": "chapter_failed", "chapter": chapter_index, "title": title}
+        )
+        self._emit_progress(
+            progress_callback,
+            "chapter_done",
+            index=chapter_index,
+            title=title,
+            ok=False,
+            reason=last_reason or "块级重试额度已用尽",
+            passed_chunks=last_passed,
+            total_chunks=total,
         )
         return False
 
@@ -345,6 +435,8 @@ class EpubTranslator:
 """
         try:
             await self._run_agent(prompt, ctx, "目录翻译")
+        except asyncio.CancelledError:
+            raise  # 取消必须穿透，否则会被下面的宽泛 except 吞掉（见 chunk_translator）
         except Exception as e:
             self.logger.error(f"目录翻译失败 {type(e).__name__}: {e}")
 
@@ -377,10 +469,17 @@ class EpubTranslator:
 """
         try:
             await self._run_agent(prompt, ctx, "图片翻译")
+        except asyncio.CancelledError:
+            raise  # 取消必须穿透，否则会被下面的宽泛 except 吞掉（见 chunk_translator）
         except Exception as e:
             self.logger.error(f"图片翻译失败 {type(e).__name__}: {e}")
 
-    def _finalize_and_report(self, ctx: EpubContext, output_file: str) -> str:
+    def _finalize_and_report(
+        self,
+        ctx: EpubContext,
+        output_file: str,
+        progress_callback: Optional[ProgressCallback] = None,
+    ) -> str:
         """写盘并如实报告完成情况"""
         completed = 0
         total = len(ctx.chapters)
@@ -419,6 +518,14 @@ class EpubTranslator:
             logger.console(f"✅ 翻译完成：{completed}/{total} 章")
 
         logger.console(f"📄 输出文件: {output_file}")
+        self._emit_progress(
+            progress_callback,
+            "job_done",
+            completed=completed,
+            total=total,
+            failed_chapters=list(failed),
+            output_file=output_file,
+        )
         return output_file
 
     def _generate_output_path(self, input_file: str, target_language: str) -> str:

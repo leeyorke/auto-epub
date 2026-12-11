@@ -2,7 +2,7 @@
 数据模型定义
 """
 
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -52,3 +52,19 @@ class TranslationProgress(BaseModel):
     # 产出的 toc.ncx 会退回原文。
     toc_titles: List[str] = Field(default_factory=list)
     images_translated: Dict[str, bool] = Field(default_factory=dict)
+
+
+class ProgressEvent(BaseModel):
+    """翻译进度事件（WebUI 用；CLI 不填回调时永远不会构造它）。
+
+    只承载类型与载荷：任务序号 `seq`、时间戳由事件落库方（Web worker）赋值，
+    引擎侧不掺和存储。`payload` 的字段口径见 docs/webui-feature.md「进度事件模型」。
+    """
+
+    type: str
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+# 进度回调签名：引擎每发生一个值得上报的节点就同步调用一次（禁止在回调里做阻塞 IO；
+# Web worker 侧负责把它投递进 asyncio 队列再落库+广播）。
+ProgressCallback = Callable[[ProgressEvent], None]

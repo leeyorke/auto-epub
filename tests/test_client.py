@@ -8,7 +8,14 @@ from auto_epub.client import (
     create_epub_agent,
     create_translator,
 )
+from auto_epub.config import ModelProviderConfig
 from auto_epub.settings import AGENT_SYSTEM_PROMPT, CHUNK_SYSTEM_PROMPT
+
+FAKE_PROVIDER = ModelProviderConfig(
+    base_url="https://api.example.com/v1",
+    api_key="test-key",
+    model="test-model",
+)
 
 
 class TestCreateEpubAgent:
@@ -82,3 +89,19 @@ class TestCreateTranslator:
         assert isinstance(translator.agent, Agent)
         assert isinstance(translator.chunk_agent, Agent)
         assert translator.cache_manager is None
+
+    def test_provider_injected_into_both_agents(self):
+        """provider= 必须同时落到两个 Agent 的模型上，且不读真实 .env。"""
+        translator = create_translator(
+            "zh", cache_enabled=False, provider=FAKE_PROVIDER
+        )
+        for agent in (translator.agent, translator.chunk_agent):
+            assert agent._model.model_name == "test-model"
+            assert str(agent._model._provider.base_url).startswith(
+                "https://api.example.com/v1"
+            )
+        assert translator.provider == FAKE_PROVIDER
+
+    def test_chunk_agent_with_provider(self):
+        agent = create_chunk_agent("ja", provider=FAKE_PROVIDER)
+        assert agent._model.model_name == "test-model"

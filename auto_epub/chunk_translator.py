@@ -31,8 +31,9 @@ parse_terms_block），不再靠正则去猜译名边界——理由见 _TERMS_B
 5. 末尾的术语块属于元数据，必须摘掉才能写进书 → split_terms_block
 """
 
+import asyncio
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior
@@ -48,6 +49,7 @@ from .agent_tools import (
 )
 from .epub_tools import EpubTools
 from .logger import get_logger
+from .models import ProgressEvent
 from .settings import (
     CARRYOVER_MAX_TOKENS,
     CARRYOVER_SEAM_CHARS,
@@ -358,8 +360,14 @@ async def translate_one_chunk(
     chapter_index: int,
     chunk_index: int,
     total: int,
+    progress_callback: Optional[Callable[[ProgressEvent], None]] = None,
 ) -> bool:
-    """翻译一块，含缓存命中、透传、块级重试。返回这块是否通过校验"""
+    """翻译一块，含缓存命中、透传、块级重试。返回这块是否通过校验
+
+    `progress_callback` 与 `logger.chunk_result` 在同一时机调用（红线 9）：
+    命中缓存、原样透传、供应商异常、校验失败、额度耗尽不发请求，每次尝试
+    都发一条 `chunk_attempt` 事件。回调抛异常只记一行日志，绝不中断翻译。
+    """
     logger = get_logger()
     source = ctx.chapter_chunks[chapter_index][chunk_index]
     stored = ctx.chunk_translations.setdefault(chapter_index, {})
@@ -375,13 +383,58 @@ async def translate_one_chunk(
             **extra,
         }
 
+    def _report(
+        _chapter: int, _chunk: int, _total: int, attempt: int, stats: dict, result=None
+    ) -> None:
+        # 参数与 logger.chunk_result 对齐（前三个恒等于闭包里的章/块/总数），
+        # 这样各分支的调用点不用改签名，日志与事件天然同点同参。
+        logger.chunk_result(_chapter, _chunk, _total, attempt, stats, result)
+        if progress_callback is None:
+            return
+        payload: dict = {
+            "chapter": chapter_index,
+            "chunk": chunk_index,
+            "total_chunks": total,
+            "attempt": attempt,
+            "ok": bool(stats.get("ok")),
+            "cached": bool(stats.get("cached")),
+            "passthrough": bool(stats.get("passthrough")),
+            "reason": stats.get("reason"),
+            "src_chars": stats.get("src_chars"),
+            "out_chars": stats.get("out_chars"),
+            "src_block_tags": stats.get("src_block_tags"),
+            "out_block_tags": stats.get("out_block_tags"),
+        }
+        if result is not None:
+            try:
+                reasons = logger.final_finish_reasons(result)
+                if reasons:
+                    payload["finish_reason"] = "/".join(reasons)
+            except Exception:
+                pass
+            try:
+                usage = result.usage()
+                usage_payload = {}
+                for attr in ("input_tokens", "output_tokens", "requests"):
+                    value = getattr(usage, attr, None)
+                    if value is not None:
+                        usage_payload[attr] = value
+                if usage_payload:
+                    payload["usage"] = usage_payload
+            except Exception:
+                pass
+        try:
+            progress_callback(ProgressEvent(type="chunk_attempt", payload=payload))
+        except Exception as e:  # 观测通道不许拖死翻译（与 logger 写失败降级同口径）
+            logger.info(f"进度回调失败（不影响翻译）: {type(e).__name__}: {e}")
+
     # 1. 块级缓存（内容哈希寻址）：命中就完全不发 API。
     #    这是块级续译的全部机制——文件存在即进度，不必为每块写一次进度文件。
     if cacheable:
         cached = ctx.cache_manager.load_chunk(ctx.cache_key, cache_id, source)  # type: ignore[union-attr]
         if cached and cached.strip():
             stored[chunk_index] = cached
-            logger.chunk_result(
+            _report(
                 chapter_index,
                 chunk_index,
                 total,
@@ -395,7 +448,7 @@ async def translate_one_chunk(
         stored[chunk_index] = source
         if cacheable:
             ctx.cache_manager.save_chunk(ctx.cache_key, cache_id, source, source)  # type: ignore[union-attr]
-        logger.chunk_result(
+        _report(
             chapter_index,
             chunk_index,
             total,
@@ -409,7 +462,7 @@ async def translate_one_chunk(
     if ctx.attempts(chapter_index, chunk_index) > MAX_CHUNK_RETRIES:
         # 上一轮章级重试已经把这块的额度用光了。这里必须留一行，否则整块
         # "什么都没干就失败"在日志里是一片空白（红线 9）。
-        logger.chunk_result(
+        _report(
             chapter_index,
             chunk_index,
             total,
@@ -449,8 +502,20 @@ async def translate_one_chunk(
                 )
                 raw = run_result.output
                 result = run_result
+        except asyncio.CancelledError:
+            # 任务被取消（Web worker 的 cancel）：必须穿透出去终结整本书。
+            # 若落进下面的宽泛 except，这里会被记成一次普通失败然后继续重试，
+            # 取消就会被整块吞掉——已通过校验的块早已进块缓存，直接抛不丢进度。
+            _report(
+                chapter_index,
+                chunk_index,
+                total,
+                attempt,
+                _stats("", ok=False, reason="任务已取消"),
+            )
+            raise
         except Exception as e:
-            logger.chunk_result(
+            _report(
                 chapter_index,
                 chunk_index,
                 total,
@@ -461,7 +526,7 @@ async def translate_one_chunk(
             # 直接保留原文算完成，避免把整章预算烧在同一块上。
             if isinstance(e, UnexpectedModelBehavior):
                 stored[chunk_index] = source
-                logger.chunk_result(
+                _report(
                     chapter_index,
                     chunk_index,
                     total,
@@ -493,7 +558,7 @@ async def translate_one_chunk(
         if translated.strip() and not leaked:
             stored[chunk_index] = translated
 
-        logger.chunk_result(
+        _report(
             chapter_index,
             chunk_index,
             total,
@@ -524,7 +589,11 @@ async def translate_one_chunk(
 
 
 async def translate_chapter_chunks(
-    agent: Agent[None, str], ctx: EpubContext, chapter_index: int, total: int
+    agent: Agent[None, str],
+    ctx: EpubContext,
+    chapter_index: int,
+    total: int,
+    progress_callback: Optional[Callable[[ProgressEvent], None]] = None,
 ) -> Tuple[int, int]:
     """按块号顺序翻译整章。返回 (通过校验的块数, 总块数)
 
@@ -537,7 +606,9 @@ async def translate_chapter_chunks(
             # 已有译文（同一章内不该出现，防御性跳过）
             passed += 1
             continue
-        if await translate_one_chunk(agent, ctx, chapter_index, chunk_index, total):
+        if await translate_one_chunk(
+            agent, ctx, chapter_index, chunk_index, total, progress_callback
+        ):
             passed += 1
 
     if passed < total:

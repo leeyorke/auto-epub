@@ -7,6 +7,8 @@
 import asyncio
 from unittest.mock import Mock
 
+import pytest
+
 from ebooklib import epub
 
 import auto_epub.chunk_translator as ct
@@ -356,3 +358,71 @@ class TestTranslateOneChunkNoApiBranches:
         done = asyncio.run(translate_one_chunk(agent, ctx, 1, 0, 1))
         assert done is False
         agent.run.assert_not_called()
+
+
+class TestChunkProgressCallback:
+    """进度回调必须与 chunk_result 同点发出（红线 9 在 Web 侧的落地口径）。"""
+
+    def test_cache_hit_emits_event(self):
+        cache = Mock()
+        cache.load_chunk.return_value = "<p>缓存译文</p>"
+        ctx = _context_for_translate(cache_manager=cache)
+        ctx.chapter_chunks[1] = ["<p>Hello</p>"]
+        events = []
+
+        done = asyncio.run(
+            translate_one_chunk(Mock(), ctx, 1, 0, 1, progress_callback=events.append)
+        )
+        assert done is True
+        assert len(events) == 1
+        assert events[0].type == "chunk_attempt"
+        assert events[0].payload["cached"] is True
+        assert events[0].payload["ok"] is True
+        assert events[0].payload["attempt"] == 0
+
+    def test_exhausted_budget_emits_failed_event_without_request(self):
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = ["<p>Hello</p>"]
+        for _ in range(ct.MAX_CHUNK_RETRIES + 1):
+            ctx.record_attempt(1, 0)
+        events = []
+
+        done = asyncio.run(
+            translate_one_chunk(Mock(), ctx, 1, 0, 1, progress_callback=events.append)
+        )
+        assert done is False
+        assert len(events) == 1
+        assert events[0].payload["ok"] is False
+        assert "额度" in events[0].payload["reason"]
+
+    def test_cancelled_error_propagates_instead_of_retrying(self):
+        """Web 取消走 task.cancel()：CancelledError 必须穿透块循环而不是被当普通失败重试。"""
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = ["<p>Hello</p>"]
+        agent = Mock()
+        agent.run = Mock(side_effect=asyncio.CancelledError())
+        events = []
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                translate_one_chunk(
+                    agent, ctx, 1, 0, 1, progress_callback=events.append
+                )
+            )
+        assert len(events) == 1
+        assert events[0].payload["ok"] is False
+        assert events[0].payload["reason"] == "任务已取消"
+        agent.run.assert_called_once()
+
+    def test_raising_callback_does_not_break_translation(self):
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = ["</section></div>"]
+
+        def boom(_event):
+            raise RuntimeError("回调炸了")
+
+        done = asyncio.run(
+            translate_one_chunk(Mock(), ctx, 1, 0, 1, progress_callback=boom)
+        )
+        assert done is True
+        assert ctx.chunk_translations[1][0] == "</section></div>"

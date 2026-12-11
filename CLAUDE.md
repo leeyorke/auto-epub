@@ -36,6 +36,14 @@ python main.py clear book.epub -l zh
 # 清空全部翻译缓存（不指定书籍路径）
 python main.py clear
 
+# 启动 Web 界面（Next 3496 + FastAPI 6680；需先 uv sync --extra web 并构建前端）
+uv sync --extra web && pnpm install --prefix web && pnpm --prefix web run build
+python main.py web
+# Web 开发模式（两终端）：uv run uvicorn auto_epub.web.app:create_app --factory --port 6680
+#                       pnpm -C web dev
+# Web 相关测试（需 --extra web，新颖用例在 tests/test_web.py）
+uv run --extra web python -m pytest tests/test_web.py -v
+
 # 运行示例脚本
 python example.py
 

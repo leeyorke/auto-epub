@@ -100,6 +100,39 @@ python main.py clear book.epub -l zh
 python main.py clear
 ```
 
+### 网页界面（WebUI）
+
+不想敲命令时可以用浏览器页面翻译：上传多本书批量排队、看实时进度（章/块粒度）、取消/续译、下载译本，
+模型供应商也在页面里配置（多档案、设默认、连通性测试）。设计与约束见 [docs/webui-feature.md](./docs/webui-feature.md)。
+
+```bash
+# 安装 Python Web 依赖（optional extra，含 FastAPI/uvicorn）
+uv sync --extra web
+
+# 构建前端（Node >= 20、pnpm）
+pnpm install --prefix web
+pnpm --prefix web run build
+
+# 一条命令同启前端(3496)+后端(6680) 并自动打开浏览器
+python main.py web
+# 不自动开浏览器：python main.py web --no-open
+# 改端口：     python main.py web --port 3496 --api-port 6680
+```
+
+首次进入先去「供应商设置」：可把已有的 `~/.auto-epub/.env` 一键导入为默认档案，
+或新建任意 OpenAI 兼容供应商（base_url / api_key / 模型名）。Key 只保存在本机后端文件中，
+页面上只显示掩码。
+
+开发模式（前端热更新）：
+
+```bash
+终端一：uv run uvicorn auto_epub.web.app:create_app --factory --port 6680
+终端二：pnpm -C web dev
+```
+
+> ⚠️ Web 界面只监听 `127.0.0.1` 且无登录鉴权：本机任何人打开浏览器都能用你的 Key 翻译、下载书籍。
+> 不要把端口转发/反向代理到局域网或公网。关掉页面不会停止正在进行的翻译（任务在后端继续）。
+
 ### 查看版本
 
 ```bash

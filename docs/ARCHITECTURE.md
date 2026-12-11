@@ -489,7 +489,8 @@ client.py 中显式设置 `extra_body={"thinking": {"type": "disabled"}}`，兼�
 | `tests/test_agent_tools.py` | 标签计数两口径一致性、目录 collect↔apply 严格同序、EpubContext 状态机（乱序写入按块号还原、thin_chunks 只看块级、`prepare_chapter` **不重置 attempts**）、merge_glossary 先到先得并走 update_progress、finalize_chapter 保存闸门（有 pending 块拒绝且不写进度、判定不完整照写 book 但不进 completed） |
 | `tests/test_translator.py` | 待译章节过滤（匹配键是 `get_id()`）、输出路径生成、失败章节幂等标记、缓存恢复与"缺失即踢回重译"、chunk_agent 惰性创建只建一次 |
 | `tests/test_client.py` | 两个 Agent 工厂的系统提示词占位符替换、**工具集清点**：目录/图片工具齐全且章节级工具没有复活 |
-| `tests/test_cli.py` | `-q` 与 `-v` 互斥、扩展名校验顺序、clear 缺 `-l` 报错、version 输出 |
+| `tests/test_cli.py` | `-q` 与 `-v` 互斥、扩展名校验顺序、clear 缺 `-l` 报错、version 输出；`web` 命令缺 extra / 缺前端构建产物时的拒绝提示 |
+| `tests/test_web.py` | Web 后端（假 translator 注入）：供应商掩码与原子落盘、整批上传校验与去重、同书同语言活跃任务 409、状态机终态派生（部分完成）、取消→续译、SSE 事件序列、任务库重启恢复 |
 | `tests/test_concurrent_manager.py` | 未投入主流程的并发控制器公共行为：结果保序、单任务异常被捕获不炸整批、max_workers 串行上限 |
 
 **写新测试的约定：** 行为断言经由公共接口（同 TDD 原则），不断言私有实现细节；凡属上面红线表里的不变量，改动时必须有对应测试先红后绿。
@@ -519,6 +520,24 @@ def translate_metadata(ctx: RunContext[EpubContext]) -> str:
 ### 4. 跨书籍共享术语表
 
 当前术语表按书缓存。系列作品可以考虑全局术语表预加载。
+
+## WebUI（Next.js + FastAPI，2026 落地）
+
+页面方案全文见 [`docs/webui-feature.md`](./webui-feature.md)；这里只记架构分层与不变量的增补，不重复方案细节。
+
+**分层：** 浏览器 → Next.js（`web/`，App Router + TypeScript，端口 **3496**）→ 同源 rewrites 转发 `/api/*` → FastAPI 后端（`auto_epub/web/`，端口 **6680**，只绑 127.0.0.1、无鉴权）→ 现有翻译引擎。启动入口是 CLI 的 `web` 子命令（`python main.py web`：同进程 uvicorn + 子进程 `next start` 跑预构建产物；不用 standalone `server.js`，因 Windows pnpm 符号链接下其启动 `stat` 报 EPERM），依赖走 optional extra `web`（`fastapi`/`uvicorn`/`python-multipart`/`httpx`），纯 CLI 安装不受影响。前端只是翻译的遥控器：切分、块循环、校验、缓存、写盘时机全部仍在 Python 侧，Web 层没有第二套实现。
+
+**【Web 不变量】批量任务全局串行（单 worker）。** 时间戳日志器是模块单例（`init_logger` 每本书覆盖全局），多本书并行翻译会互相踩日志状态，且每本新建的 `CacheManager` 实例对同一 `cache_key` 的并发写没有跨实例锁。放开并行前必须先把日志器改成实例/上下文传递并单独评审——这也是「未来扩展方向 2. 并发翻译」的前置条件，Web 的串行队列不算对它的解法。
+
+**供应商注入（向后兼容加参数）：** `ModelProviderConfig` + `get_model_provider(override)` 三项全必填校验（错误不回显 Key 值）；`create_translator/create_*_agent(provider=...)` 把同一份配置同时灌进两个 Agent（保持两边预算一致）。None 时回落 `~/.auto-epub/.env`，CLI 行为不变。Web 档案存 `~/.auto-epub/providers.json`（原子写，照抄缓存手法），任务创建时钉住 `provider_id` 并快照 `base_url/model`，运行中改档案不影响已排队任务；所有响应只给掩码 Key。
+
+**进度回调与红线 9：** `translate_epub(output_file=..., progress_callback=...)` 为 Web 新增的可选参数（不传时行为逐字节不变）。章起止、`job_done`、目录/图片阶段切换在编排层发事件；块级在 `chunk_translator` 里与 `logger.chunk_result` **同一时机**发 `chunk_attempt`（含命中缓存、透传、供应商异常、额度耗尽不发请求全部分支），保证文件日志与页面事件流两份留痕一致。回调异常只记一行日志、绝不中断翻译。`output_file` 缺省仍走同目录 `{stem}({lang}).epub` 规则。
+
+**取消的穿透修复（引擎侧真 bug）：** Web 取消靠 `task.cancel()`，但 `asyncio.CancelledError` 在 Python 3.10 是 `Exception` 子类，会被 `translate_one_chunk` 的宽泛 `except Exception` 吞成普通失败并继续重试同块。已修：块循环与目录/图片阶段显式 `except asyncio.CancelledError: raise`（并为被取消的那次尝试留一行 `chunk_result`）。已通过校验的块早已进块缓存、未完成章不标记完成，取消即等价于 CLI 的 Ctrl-C。
+
+**两份状态别混：** Web 队列状态在 `~/.auto-epub/web/jobs.db`（SQLite），翻译进度仍在既有缓存 JSON，两边谁也不写对方（红线 5）。上传原件按内容 SHA-256 存 `web/library/{sha256}.epub`——落盘名的稳定性是缓存键（绝对路径+语言）能命中续传的前提，随机临时路径会直接打碎断点续传。任务终态从引擎事件派生（`completed == total` 才算完成，部分章节失败是 `completed_with_failures` 且译本可下载但必须告警）。同一「sha256+语言」只允许一个活跃任务，挡的是同缓存键双写。
+
+**安全边界：** 仅回环、无鉴权，API Key 明文存后端（与 `.env` 同一信任级别）但永不回传前端；页面不渲染任何书籍 HTML，日志/事件一律转义展示。把端口转到局域网/公网即等于把 Key 与书库敞开——LAN 化必须先加鉴权单独立项。
 
 ## 总结
 

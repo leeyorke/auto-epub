@@ -3,7 +3,13 @@
 """
 
 import asyncio
+import os
+import shutil
+import socket
+import subprocess
 import sys
+import time
+import webbrowser
 from pathlib import Path
 from typing import Optional
 
@@ -184,6 +190,167 @@ def clear(
     cache_manager.clear_cache(cache_key)
 
     print(f"✓ 已清除缓存：{file_path} -> {target_language}")
+
+
+def _next_build_marker(web_root: Path) -> Path:
+    """判断前端是否构建过的标记：Next 生产构建必落的 BUILD_ID。"""
+    return web_root / ".next" / "BUILD_ID"
+
+
+def _next_bin_path(web_root: Path) -> Path:
+    """next CLI 入口（用 node 直接跑它，避开 Windows 下 .bin 下的 .cmd shim）。"""
+    return web_root / "node_modules" / "next" / "dist" / "bin" / "next"
+
+
+def _port_open(host: str, port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(0.5)
+    try:
+        return sock.connect_ex((host, port)) == 0
+    finally:
+        sock.close()
+
+
+async def _wait_for_port(
+    host: str,
+    port: int,
+    timeout: float = 30.0,
+    proc: Optional[subprocess.Popen] = None,
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False  # 子进程已退出，别干等满超时
+        if _port_open(host, port):
+            return True
+        await asyncio.sleep(0.2)
+    return False
+
+
+async def _run_web_servers(
+    *,
+    host: str,
+    port: int,
+    api_port: int,
+    no_open: bool,
+    next_bin: Path,
+    web_root: Path,
+) -> None:
+    """同进程跑 uvicorn(FastAPI) + 子进程跑 `next start`，Ctrl-C 时一起收尾。
+
+    不走 standalone 的 server.js：Windows 下 pnpm 的符号链接让它 stat 时
+    EPERM 直接崩（实测）；`next start` 直跑预构建产物无此问题，且静态资源齐全。
+    """
+    import uvicorn
+
+    from .web.app import create_app
+
+    api_app = create_app()
+    server = uvicorn.Server(
+        uvicorn.Config(api_app, host=host, port=api_port, log_level="warning")
+    )
+    api_task = asyncio.create_task(server.serve())
+    next_proc: Optional[subprocess.Popen] = None
+    try:
+        if not await _wait_for_port(host, api_port):
+            raise RuntimeError(f"后端服务未能在 {api_port} 端口启动")
+
+        env = os.environ.copy()
+        env["AUTO_EPUB_API_URL"] = f"http://{host}:{api_port}"
+        next_proc = subprocess.Popen(
+            [
+                "node",
+                str(next_bin),
+                "start",
+                "--hostname",
+                host,
+                "--port",
+                str(port),
+            ],
+            cwd=str(web_root),
+            env=env,
+        )
+        if not await _wait_for_port(host, port, proc=next_proc):
+            raise RuntimeError(f"Web 前端未能在 {port} 端口启动")
+
+        page_url = f"http://{host}:{port}"
+        print(f"📚 Web 界面已就绪：{page_url}（API 在 {api_port} 端口，Ctrl-C 退出）")
+        if not no_open:
+            webbrowser.open(page_url)
+        await api_task
+    finally:
+        server.should_exit = True
+        if next_proc is not None and next_proc.poll() is None:
+            next_proc.terminate()
+            try:
+                next_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                next_proc.kill()
+        if not api_task.done():
+            try:
+                await asyncio.wait_for(api_task, timeout=10)
+            except Exception:
+                api_task.cancel()
+
+
+@app.command()
+def web(
+    host: Annotated[
+        str,
+        Option("--host", help="监听地址（默认仅本机 127.0.0.1；无鉴权，不要改到公网）"),
+    ] = "127.0.0.1",
+    port: Annotated[int, Option("--port", help="Next.js 前端端口")] = 3496,
+    api_port: Annotated[int, Option("--api-port", help="FastAPI 后端端口")] = 6680,
+    no_open: Annotated[bool, Option("--no-open", help="不自动打开浏览器")] = False,
+) -> None:
+    """启动 Web 界面：Next.js 前端（3496）+ FastAPI 后端（6680）同启。
+
+    例：
+      python main.py web
+      python main.py web --no-open --port 3496 --api-port 6680
+
+    前置：uv sync --extra web；pnpm install --prefix web；
+    pnpm --prefix web run build（未构建时本命令会拒绝启动并给提示）。
+    开发模式：终端一 uvicorn auto_epub.web.app:create_app --factory --port 6680，
+    终端二 pnpm -C web dev。
+    """
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn  # noqa: F401
+    except ImportError:
+        print("❌ 未安装 Web 依赖，请先执行：uv sync --extra web")
+        raise Exit(code=1)
+
+    if shutil.which("node") is None:
+        print("❌ 未找到 node，请先安装 Node.js >= 20（前端构建产物靠它运行）")
+        raise Exit(code=1)
+
+    web_root = Path(__file__).resolve().parent.parent / "web"
+    if (
+        not _next_build_marker(web_root).exists()
+        or not _next_bin_path(web_root).exists()
+    ):
+        print("❌ 未找到前端构建产物（web/.next/BUILD_ID 或 web/node_modules/next）")
+        print("   请先构建：pnpm install --prefix web && pnpm --prefix web run build")
+        print(
+            "   或用开发模式：uvicorn auto_epub.web.app:create_app --factory --port 6680"
+        )
+        print("   另开终端：pnpm -C web dev")
+        raise Exit(code=1)
+
+    try:
+        asyncio.run(
+            _run_web_servers(
+                host=host,
+                port=port,
+                api_port=api_port,
+                no_open=no_open,
+                next_bin=_next_bin_path(web_root),
+                web_root=web_root,
+            )
+        )
+    except KeyboardInterrupt:
+        print("\n已停止 Web 服务")
 
 
 @app.command()

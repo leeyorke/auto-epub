@@ -12,6 +12,20 @@ APP_DIR = Path.home() / ".auto-epub"
 CACHE_DIR = APP_DIR / "cache"
 LOG_DIR = APP_DIR / "logs"
 
+# WebUI 数据（见 docs/webui-feature.md）：供应商档案与任务库、原件库、译本输出收口在
+# ~/.auto-epub/web/ 下，与既有 cache/（翻译缓存键不变）和 logs/ 并列互不侵入。
+WEB_DIR = APP_DIR / "web"
+PROVIDERS_FILE = APP_DIR / "providers.json"
+JOBS_DB_FILE = WEB_DIR / "jobs.db"
+LIBRARY_DIR = WEB_DIR / "library"
+OUTPUTS_DIR = WEB_DIR / "outputs"
+# 单本上传上限（200MB）：整本 EPUB 常见几十 MB，留足余量同时防呆。属后端常量，
+# 不进设置页表单（见方案「安全与隐私」）。
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+# Web worker 并发上限。写死 1：日志器是模块单例、多任务并行前置条件未满足
+# （见 docs/webui-feature.md「任务队列与状态机」），放开前必须先立项评审。
+WEB_JOB_CONCURRENCY = 1
+
 
 def migrate_legacy_dir(legacy_name: str, target: Path) -> None:
     """把工作目录里的旧版缓存/日志目录整体搬到 ~/.auto-epub 下

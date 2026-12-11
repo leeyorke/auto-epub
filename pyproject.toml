@@ -12,6 +12,14 @@ dependencies = [
     "ruff>=0.14.13",
 ]
 
+[project.optional-dependencies]
+web = [
+    "fastapi>=0.162.5",
+    "httpx>=0.28.1",
+    "python-multipart>=0.0.21",
+    "uvicorn>=0.40.0",
+]
+
 [[tool.uv.index]]
 url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple/"
 default = true

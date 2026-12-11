@@ -164,16 +164,38 @@ class TestGetModelProvider:
         )
 
     def test_get_model_provider_partial_env(self, clean_env):
-        """A partially configured .env passes through as empty strings."""
+        """Partial .env (any field empty) is a hard error naming the missing field."""
         with patch(
             "auto_epub.config._load_env",
             return_value=("https://api.example.com/v1", "", "test-model"),
         ):
-            provider = get_model_provider()
+            with pytest.raises(ValueError, match="missing api_key"):
+                get_model_provider()
 
-        assert provider.base_url == "https://api.example.com/v1"
-        assert provider.api_key == ""
-        assert provider.model == "test-model"
+    def test_get_model_provider_override_skips_env(self, clean_env):
+        """An explicit override is validated and returned without touching .env."""
+        with patch("auto_epub.config._load_env") as mock_load:
+            provider = get_model_provider(
+                _ModelProvider(
+                    base_url="  https://api.example.com/v1 ",
+                    api_key=" test-key ",
+                    model=" test-model ",
+                )
+            )
+        mock_load.assert_not_called()
+        assert provider == _ModelProvider(
+            base_url="https://api.example.com/v1",
+            api_key="test-key",
+            model="test-model",
+        )
+
+    def test_get_model_provider_override_missing_fields(self, clean_env):
+        """Override with missing fields fails and never echoes the api_key value."""
+        with pytest.raises(ValueError, match="missing base_url, model") as exc:
+            get_model_provider(
+                _ModelProvider(base_url="", api_key="secret-marker", model="")
+            )
+        assert "secret-marker" not in str(exc.value)
 
     def test_get_model_provider_calls_load_env(self, clean_env):
         """Should call _load_env internally."""

@@ -16,6 +16,8 @@
 | **auto_epub/config.py** | 配置加载 | 从 `.env` 加载 API 配置（base_url / api_key / model） |
 | **auto_epub/settings.py** | 常量配置 + 系统提示词 | `CHUNK_SYSTEM_PROMPT`（块级，无工具）、`AGENT_SYSTEM_PROMPT`（目录/图片）、应用数据目录（`APP_DIR`/`CACHE_DIR`/`LOG_DIR` 与旧目录迁移 `migrate_legacy_dir`）、token 限制、重试次数、接力包预算、标签比例阈值、功能开关、日志开关 |
 | **auto_epub/concurrent_manager.py** | 并发控制器 | asyncio 并发 + 速率限制，**当前未被主流程使用** |
+| **auto_epub/web/** | WebUI 后端（FastAPI） | `app.py` 路由工厂（供应商/批量/SSE/下载，端口 6680）、`providers.py` 供应商档案存储（掩码+原子写）、`store.py` SQLite 任务库与事件、`worker.py` 单 worker 串行队列与取消、`uploads.py` 上传校验与内容哈希落盘、`schemas.py` API 契约 |
+| **web/** | WebUI 前端（Next.js） | App Router + TypeScript（端口 3496）：任务列表、新建批量、批次详情（SSE 实时进度+日志尾巴）、供应商设置；`src/lib/{api,types,useJobEvents}` 与后端 schemas 对照 |
 | **auto_epub/__init__.py** | 包初始化 | 导出主要类和函数，`__version__` |
 
 ## 配置和文档
@@ -31,6 +33,7 @@
 | **CLAUDE.md** | 面向 Claude Code 的代码库指南（只放命令、导航、红线索引） |
 | **docs/QUICKSTART.md** | 快速开始指南 |
 | **docs/ARCHITECTURE.md** | 架构设计文档 —— 设计决策、不变量、诊断日志的唯一出处 |
+| **docs/webui-feature.md** | Web 页面方案（Next.js + FastAPI）：架构、API 契约、进度事件、安全与分阶段落地（已实现） |
 
 ## 重要区分
 
@@ -135,9 +138,11 @@ auto-epub/
 │   ├── logger.py             ← 诊断日志
 │   ├── cache_manager.py      ← 缓存管理
 │   ├── concurrent_manager.py ← 并发控制器（未使用）
-│   ├── cli.py                ← 命令行接口
-│   ├── config.py             ← 配置加载
-│   └── settings.py           ← 常量配置 + 系统提示词
+│   ├── cli.py                ← 命令行接口（含 web 启动命令）
+│   ├── config.py             ← 配置加载（ModelProviderConfig + .env）
+│   ├── settings.py           ← 常量配置 + 系统提示词
+│   └── web/                  ← FastAPI 后端（app/providers/store/worker/uploads/schemas）
+├── web/                      ← Next.js 前端（src/app 四个页面 + src/lib API/SSE 客户端）
 ├── docs/                     ← 文档（本目录）
 ├── main.py                   ← CLI 入口
 ├── example.py                ← 编程式调用示例
