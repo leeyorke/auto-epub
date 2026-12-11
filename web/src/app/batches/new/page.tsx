@@ -3,8 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { BookOpen, ChevronDown, X } from "lucide-react";
 
+import { Cover } from "@/components/Cover";
+import { Segmented } from "@/components/Segmented";
+import { SwitchRow } from "@/components/Switch";
+import { useToast } from "@/components/Toast";
 import { api } from "@/lib/api";
+import { parseBookName } from "@/lib/bookName";
+import { formatBytes } from "@/lib/format";
 import type { ProviderPublic } from "@/lib/types";
 
 const LANG_PRESETS = [
@@ -18,13 +25,22 @@ const LANG_PRESETS = [
   { value: "ru", label: "俄文 (ru)" },
 ];
 
+const CONCURRENCY_HELP: Record<number, string> = {
+  1: "完全串行，术语最一致，速度最慢。",
+  2: "稳妥，适合被限流的免费额度。",
+  3: "推荐。章节/块并行，术语一致性靠后续波次收敛。",
+  4: "最快，更吃供应商额度，易触发限流。",
+};
+
 export default function NewBatchPage() {
   const router = useRouter();
+  const toast = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
   const [providers, setProviders] = useState<ProviderPublic[]>([]);
   const [providerId, setProviderId] = useState<string>("");
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [shake, setShake] = useState(false);
   const [langPreset, setLangPreset] = useState("zh");
   const [customLang, setCustomLang] = useState("");
   const [translateToc, setTranslateToc] = useState(true);
@@ -51,11 +67,15 @@ export default function NewBatchPage() {
 
   const addFiles = (incoming: FileList | File[] | null) => {
     if (!incoming) return;
-    const next = Array.from(incoming).filter((f) => /\.epub$/i.test(f.name));
-    if (next.length !== Array.from(incoming).length) {
-      setError("仅支持 .epub 文件，其余文件已忽略");
+    const all = Array.from(incoming);
+    const next = all.filter((f) => /\.epub$/i.test(f.name));
+    if (next.length !== all.length) {
+      // 非 .epub：Dropzone 抖动一次并 Toast（§7.2），不再整页报错
+      toast("仅支持 .epub 文件，其余文件已忽略");
+      setShake(true);
+      window.setTimeout(() => setShake(false), 260);
     }
-    setFiles((prev) => [...prev, ...next]);
+    if (next.length > 0) setFiles((prev) => [...prev, ...next]);
   };
 
   const targetLang = (langPreset === "__custom__" ? customLang : langPreset).trim();
@@ -85,8 +105,9 @@ export default function NewBatchPage() {
 
     setBusy(true);
     try {
-      const batch = await api.createBatch(form);
-      router.push(`/batches/${batch.id}`);
+      await api.createBatch(form);
+      toast("已加入队列");
+      router.push("/");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -94,163 +115,234 @@ export default function NewBatchPage() {
     }
   };
 
+  const hasFiles = files.length > 0;
+
   return (
     <>
-      <h1>新建批量翻译</h1>
-      <p className="muted">
-        支持一次上传多本书，按提交顺序排队翻译；同一本书同一语言已有进行中的任务时将拒绝重复提交。
-      </p>
-      {error && <div className="error-box">{error}</div>}
-
-      {providers.length === 0 ? (
-        <div className="warn-box">
-          还没有模型供应商档案。请先到{" "}
-          <Link href="/settings/providers">供应商设置</Link>{" "}
-          新建档案，或一键导入现有的 <code>~/.auto-epub/.env</code>。
-        </div>
-      ) : null}
-
-      <div
-        className={`dropzone${dragging ? " dragging" : ""}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragging(false);
-          addFiles(e.dataTransfer.files);
-        }}
-      >
-        把 EPUB 文件拖进来，或{" "}
-        <button type="button" onClick={() => inputRef.current?.click()}>
-          选择文件
-        </button>
-        <input
-          ref={inputRef}
-          type="file"
-          accept=".epub"
-          multiple
-          hidden
-          onChange={(e) => {
-            addFiles(e.target.files);
-            e.target.value = "";
-          }}
-        />
+      <div className="page-head">
+        <div className="overline">新建</div>
+        <h1 className="page-title">新建批量翻译</h1>
+        <p className="page-desc">
+          支持一次上传多本书，按提交顺序排队；同一本书同一语言已有进行中任务时将拒绝重复提交。
+        </p>
       </div>
 
-      {files.length > 0 && (
-        <>
-          <p>待翻译（{files.length} 本）：</p>
-          <ul className="file-list">
-            {files.map((f, i) => (
-              <li key={`${f.name}-${i}`}>
-                {f.name}（约 {(f.size / 1024 / 1024).toFixed(1)} MB）{" "}
-                <button
-                  type="button"
-                  onClick={() => setFiles((prev) => prev.filter((_, idx) => idx !== i))}
-                >
-                  移除
-                </button>
-              </li>
-            ))}
-          </ul>
-        </>
+      {error && <div className="error-box">{error}</div>}
+
+      {providers.length === 0 && (
+        <div className="warn-box">
+          还没有模型供应商档案。请先到{" "}
+          <Link href="/settings/providers" style={{ textDecoration: "underline" }}>
+            供应商设置
+          </Link>{" "}
+          保存一个供应商档案，或一键导入现有的 <span className="mono">~/.auto-epub/.env</span>。
+        </div>
       )}
 
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submit();
-        }}
-      >
-        <div className="field">
-          <label htmlFor="lang">目标语言</label>
-          <select
-            id="lang"
-            value={langPreset}
-            onChange={(e) => setLangPreset(e.target.value)}
+      <div className="new-grid">
+        <div>
+          <div
+            className={`dropzone${dragging ? " dragging" : ""}${hasFiles ? " compact" : ""}${shake ? " dz-shake" : ""}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              addFiles(e.dataTransfer.files);
+            }}
           >
-            {LANG_PRESETS.map((l) => (
-              <option key={l.value} value={l.value}>
-                {l.label}
-              </option>
-            ))}
-            <option value="__custom__">自定义…</option>
-          </select>
-          {langPreset === "__custom__" && (
+            <span className="dz-icon" aria-hidden="true">
+              <BookOpen size={hasFiles ? 24 : 48} strokeWidth={1.25} />
+            </span>
+            {hasFiles ? (
+              <>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span className="label" style={{ color: "var(--ink-2)", display: "block" }}>
+                    {dragging ? "松开即可添加" : "还可以继续添加 EPUB"}
+                  </span>
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    已选 {files.length} 本，拖拽或点击继续添加
+                  </span>
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => inputRef.current?.click()}>
+                  选择文件
+                </button>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: 16, fontWeight: 600, color: "var(--ink)" }}>
+                  {dragging ? "松开即可添加" : "把 EPUB 文件拖到这里"}
+                </div>
+                <div className="muted" style={{ fontSize: 13 }}>
+                  或者点击选择，可以一次添加多本书
+                </div>
+                <button type="button" className="btn btn-secondary" onClick={() => inputRef.current?.click()}>
+                  选择文件
+                </button>
+              </>
+            )}
             <input
-              type="text"
-              style={{ marginTop: "0.5rem" }}
-              placeholder="如：中文（简体）/ pt / ar"
-              value={customLang}
-              onChange={(e) => setCustomLang(e.target.value)}
+              ref={inputRef}
+              type="file"
+              accept=".epub"
+              multiple
+              hidden
+              onChange={(e) => {
+                addFiles(e.target.files);
+                e.target.value = "";
+              }}
             />
+          </div>
+
+          {hasFiles && (
+            <div className="file-list" aria-label="已选文件">
+              {files.map((f, i) => {
+                const parsed = parseBookName(f.name);
+                return (
+                  <div className="file-row" key={`${f.name}-${i}`}>
+                    <Cover name={parsed.title} width={28} height={40} fontSize={9} />
+                    <span className="file-title" title={f.name}>
+                      {parsed.title}
+                      {parsed.author ? ` · ${parsed.author}` : ""}
+                    </span>
+                    <span className="file-size">{formatBytes(f.size)}</span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon"
+                      aria-label={`移除 ${parsed.title}`}
+                      onClick={() => setFiles((prev) => prev.filter((_, idx) => idx !== i))}
+                    >
+                      <X size={15} strokeWidth={1.5} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 
-        <div className="field">
-          <label htmlFor="provider">模型供应商</label>
-          <select
-            id="provider"
-            value={providerId}
-            onChange={(e) => setProviderId(e.target.value)}
-          >
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} · {p.model}
-                {p.is_active ? "（默认）" : ""}
-              </option>
-            ))}
-          </select>
-        </div>
+        <form
+          className="card settings-panel"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+        >
+          <h2 className="section-title">翻译设置</h2>
 
-        <div className="field">
-          <label htmlFor="concurrency">并发数</label>
-          <select
-            id="concurrency"
-            value={concurrency}
-            onChange={(e) => setConcurrency(Number(e.target.value))}
-          >
-            <option value={1}>串行（1，完全一致的旧行为）</option>
-            <option value={2}>2</option>
-            <option value={3}>3（推荐）</option>
-            <option value={5}>5</option>
-          </select>
-          <p className="muted" style={{ marginTop: "0.35rem" }}>
-            越高越快、越吃供应商额度；频繁被限流时调回 1 或 2。并发时章节/块并行
-            翻译，术语一致性靠后波次收敛；要完全一致请选串行 1。
-          </p>
-        </div>
+          <div className="field">
+            <label htmlFor="lang">目标语言</label>
+            <div className="select-wrap">
+              <select
+                id="lang"
+                className="select"
+                value={langPreset}
+                onChange={(e) => setLangPreset(e.target.value)}
+              >
+                {LANG_PRESETS.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+                <option value="__custom__">自定义…</option>
+              </select>
+              <span className="select-chevron" aria-hidden="true">
+                <ChevronDown size={16} strokeWidth={1.5} />
+              </span>
+            </div>
+            {langPreset === "__custom__" && (
+              <input
+                type="text"
+                className="input"
+                style={{ marginTop: "var(--s-2)" }}
+                placeholder="如：中文（简体）/ pt / ar"
+                value={customLang}
+                onChange={(e) => setCustomLang(e.target.value)}
+                aria-label="自定义目标语言"
+              />
+            )}
+          </div>
 
-        <div className="checkbox-row">
-          <label>
-            <input
-              type="checkbox"
-              checked={translateToc}
-              onChange={(e) => setTranslateToc(e.target.checked)}
+          <div className="field">
+            <label htmlFor="provider">模型供应商</label>
+            <div className="select-wrap">
+              <select
+                id="provider"
+                className="select"
+                value={providerId}
+                onChange={(e) => setProviderId(e.target.value)}
+              >
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} · {p.model}
+                    {p.is_active ? "（默认）" : ""}
+                  </option>
+                ))}
+              </select>
+              <span className="select-chevron" aria-hidden="true">
+                <ChevronDown size={16} strokeWidth={1.5} />
+              </span>
+            </div>
+          </div>
+
+          <div className="field">
+            <span className="form-label" id="concurrency-label">
+              并发数
+            </span>
+            <Segmented<string>
+              ariaLabel="翻译并发数"
+              value={String(concurrency)}
+              onChange={(v) => setConcurrency(Number(v))}
+              options={[
+                { value: "1", label: "1" },
+                { value: "2", label: "2" },
+                { value: "3", label: "3", badge: "推荐" },
+                { value: "4", label: "4" },
+              ]}
             />
-            翻译目录
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={translateImages}
-              onChange={(e) => setTranslateImages(e.target.checked)}
-            />
-            翻译图片（需支持视觉的模型）
-          </label>
-          <label>
-            <input type="checkbox" checked={resume} onChange={(e) => setResume(e.target.checked)} />
-            断点续传（复用已校验块）
-          </label>
-        </div>
+            <p className="help-text" aria-live="polite">
+              {CONCURRENCY_HELP[concurrency]}
+            </p>
+          </div>
 
-        <button type="submit" className="primary" disabled={busy || providers.length === 0}>
-          {busy ? "提交中…" : `开始翻译（${files.length} 本）`}
-        </button>
-      </form>
+          <hr className="panel-divider" />
+
+          <SwitchRow
+            checked={translateToc}
+            onChange={setTranslateToc}
+            title="翻译目录"
+            desc="目录条目标题译文化"
+          />
+          <SwitchRow
+            checked={translateImages}
+            onChange={setTranslateImages}
+            title="翻译图片"
+            desc="需支持视觉的模型"
+          />
+          <SwitchRow
+            checked={resume}
+            onChange={setResume}
+            title="断点续传"
+            desc="复用已校验的块缓存，跳过已完成部分"
+          />
+
+          <hr className="panel-divider" />
+
+          <div className="submit-sticky">
+            <button
+              type="submit"
+              className="btn btn-primary btn-block"
+              disabled={busy || providers.length === 0 || files.length === 0}
+            >
+              {busy && <span className="btn-spinner" aria-hidden="true" />}
+              {files.length === 0 ? "请先添加 EPUB" : `开始翻译 · ${files.length} 本`}
+            </button>
+          </div>
+        </form>
+      </div>
     </>
   );
 }

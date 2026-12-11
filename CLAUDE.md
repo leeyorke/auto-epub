@@ -107,6 +107,7 @@ main.py / example.py     # CLI 入口 / 编程式调用示例
 
 ## 项目特有约定
 
+- **联网请求必须走代理**: 任何走网络的请求（pnpm/npm 安装、curl 下载、脚本里的 httpx/requests）先设 `HTTPS_PROXY=http://127.0.0.1:7897` + `HTTP_PROXY=http://127.0.0.1:7897` 再发，不要清空代理直连（7897 是混合端口，代理地址 scheme 写 `http://`；写 `https://` 连不上，已实测）
 - **依赖管理**: 使用 uv，镜像源为清华大学 PyPI 镜像（在 pyproject.toml 中配置）
 - **API 配置**: 通过 `.env` 文件加载，支持任意兼容 OpenAI API 格式的供应商（base_url, api_key, model）
 - **应用数据**: 缓存与日志默认在 `~/.auto-epub/`（`cache/`、`logs/`），首次运行会自动把工作目录里的旧版 `.epub_translation_cache` / `.epub_translation_logs` 整体搬过去

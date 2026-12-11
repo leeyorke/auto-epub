@@ -17,7 +17,7 @@
 | **auto_epub/settings.py** | 常量配置 + 系统提示词 | `CHUNK_SYSTEM_PROMPT`（块级，无工具）、`AGENT_SYSTEM_PROMPT`（目录/图片）、应用数据目录（`APP_DIR`/`CACHE_DIR`/`LOG_DIR` 与旧目录迁移 `migrate_legacy_dir`）、token 限制、重试次数、接力包预算、标签比例阈值、功能开关、日志开关、Web 并发（`WEB_JOB_CONCURRENCY` 书级 1 / `WEB_CHUNK_CONCURRENCY` 块级默认 3） |
 | **auto_epub/concurrent_manager.py** | 并发控制器 | asyncio 并发 + 速率限制，**当前未被主流程使用** |
 | **auto_epub/web/** | WebUI 后端（FastAPI） | `app.py` 路由工厂（供应商/批量/SSE 直连+回环 CORS/history 轮询/下载，端口 6680）、`providers.py` 供应商档案存储（掩码+原子写）、`store.py` SQLite 任务库与事件（块进度列+原地迁移）、`worker.py` 单 worker 书级串行队列（书内并发透传）与取消、`uploads.py` 上传校验与内容哈希落盘、`schemas.py` API 契约 |
-| **web/** | WebUI 前端（Next.js） | App Router + TypeScript（端口 3496）：任务列表、新建批量、批次详情（SSE 实时进度+日志尾巴）、供应商设置；`src/lib/{api,types,useJobEvents}` 与后端 schemas 对照 |
+| **web/** | WebUI 前端（Next.js） | App Router + TypeScript（端口 3496）：任务列表、新建批量、批次详情（SSE 实时进度+日志尾巴）、供应商设置；`src/lib/{api,types,useJobEvents}` 与后端 schemas 对照。视觉系统见 `docs/DESIGN.md`：令牌在 `src/app/globals.css`、Noto Serif SC 600 子集自带于 `src/app/fonts/`、组件在 `src/components/`（`Header`/`Cover`/`Segmented`/`Switch`/`Toast`/`Overlays`/`ProgressBar`/`StatusBadge`）、书名解析在 `src/lib/{bookName,format}` |
 | **auto_epub/__init__.py** | 包初始化 | 导出主要类和函数，`__version__` |
 
 ## 配置和文档

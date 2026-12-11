@@ -1,4 +1,4 @@
-import type { JobPublic } from "@/lib/types";
+import type { JobPublic, JobStatus } from "@/lib/types";
 
 export function progressPercent(completed: number, total: number): number {
   if (!total) return 0;
@@ -74,28 +74,63 @@ export function etaText(job: JobPublic): string | null {
   return `预计剩余约 ${mins} 分钟`;
 }
 
+/**
+ * 进度条（DESIGN §5.3）：条本身不叠字——[条] 右侧并排 mono 百分比，
+ * 下方一行小字写 `33 / 43 块`。进行中为刷金渐变 + 流光；完成切翠玉；失败绯红。
+ * 宽度变化走 600ms 过渡，轮询/SSE 更新时滑动而非跳变。
+ */
 export function ProgressBar({
   completed,
   total,
   completedChunks,
   totalChunks,
+  status,
+  hero = false,
 }: {
   completed: number;
   total: number;
   completedChunks?: number;
   totalChunks?: number;
+  /** 任务状态决定填充色：running/cancelling 流光金、completed 翠玉、failed 绯红 */
+  status?: JobStatus;
+  /** 英雄区大进度条（12px 高） */
+  hero?: boolean;
 }) {
   const useChunks = totalChunks != null && totalChunks > 0;
   const done = useChunks ? (completedChunks ?? 0) : completed;
   const denom = useChunks ? (totalChunks as number) : total;
   const unit = useChunks ? "块" : "章";
   const pct = progressPercent(done, denom);
+
+  const variant =
+    status === "failed"
+      ? "failed"
+      : status === "completed" || status === "completed_with_failures" || pct >= 100
+        ? "done"
+        : status === "running" || status === "cancelling"
+          ? "running"
+          : "";
+
   return (
-    <span className="progress-wrap" title={`${done}/${denom} ${unit}`}>
-      <span className="progress-bar" style={{ width: `${pct}%` }} />
-      <span className="progress-text">
-        {denom ? `${done}/${denom} ${unit} · ${pct}%` : "—"}
+    <div className="progress-block">
+      <div className="progress-row">
+        <div
+          className={`progress${hero ? " hero" : ""}${variant ? ` ${variant}` : ""}`}
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-valuetext={denom ? `${done} / ${denom} ${unit}，${pct}%` : "暂无进度"}
+        >
+          <i style={{ width: `${pct}%` }} />
+        </div>
+        <span className={`progress-pct${hero ? " hero-pct" : ""}`}>
+          {denom ? `${pct}%` : "—"}
+        </span>
+      </div>
+      <span className="progress-sub">
+        {denom ? `${done} / ${denom} ${unit}` : "暂无进度数据"}
       </span>
-    </span>
+    </div>
   );
 }
