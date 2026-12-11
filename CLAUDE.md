@@ -30,6 +30,9 @@ python main.py translate book.epub -l zh -v
 # 只输出错误（静默进度与摘要）
 python main.py translate book.epub -l zh -q
 
+# 并发翻译正文（默认串行 1；>1 时章节/块并行，上限 16，被限流时调回 1 或 2）
+python main.py translate book.epub -l zh --concurrency 3
+
 # 清理指定书的翻译缓存
 python main.py clear book.epub -l zh
 

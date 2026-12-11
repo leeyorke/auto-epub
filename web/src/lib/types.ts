@@ -54,6 +54,9 @@ export interface JobPublic {
   status: JobStatus;
   completed_chapters: number;
   total_chapters: number;
+  completed_chunks: number;
+  total_chunks: number;
+  concurrency: number;
   failed_chapters: string[];
   current_stage: string | null;
   current_chapter: number | null;
@@ -75,12 +78,14 @@ export interface BatchPublic {
   provider_id: string | null;
   provider_name: string | null;
   provider_model: string | null;
+  concurrency: number;
   jobs: JobPublic[];
 }
 
 export type JobEventType =
   | "job_started"
   | "chapter_started"
+  | "chunk_started"
   | "chunk_attempt"
   | "chapter_done"
   | "stage_started"
@@ -94,6 +99,10 @@ export interface JobEventPublic {
   type: JobEventType | string;
   ts: string;
   payload: Record<string, unknown>;
+}
+
+export interface EventHistoryPublic {
+  events: JobEventPublic[];
 }
 
 export interface LogTailPublic {

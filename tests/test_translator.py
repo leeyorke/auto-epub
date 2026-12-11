@@ -1,5 +1,8 @@
 """Tests for translator.py - 编排层（不发 API 的辅助逻辑与状态流转）。"""
 
+import asyncio
+import shutil
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from ebooklib import epub
@@ -178,3 +181,175 @@ class TestRestoreCachedChapters:
             completed_chapters=["a.xhtml"],
         )
         t._restore_cached_chapters(ctx, progress, "k")  # 不抛错即通过
+
+
+class TestClampConcurrency:
+    def test_clamps_to_1_to_16(self):
+        clamp = EpubTranslator._clamp_concurrency
+        assert clamp(0) == 1
+        assert clamp(-3) == 1
+        assert clamp(1) == 1
+        assert clamp(3) == 3
+        assert clamp(16) == 16
+        assert clamp(99) == 16
+
+    def test_invalid_values_fall_back_to_serial(self):
+        clamp = EpubTranslator._clamp_concurrency
+        assert clamp(None) == 1
+        assert clamp("x") == 1
+
+
+class _FakeChunkAgent:
+    """块级假 Agent：在 run 内记录在飞峰值，返回标签齐全的译文。"""
+
+    def __init__(self, output="<p>译文块。</p>", delay=0.03):
+        self.output = output
+        self.delay = delay
+        self.in_flight = 0
+        self.peak = 0
+
+    async def run(self, prompt, **_kwargs):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            await asyncio.sleep(self.delay)
+        finally:
+            self.in_flight -= 1
+        return SimpleNamespace(
+            output=self.output,
+            all_messages=lambda: [],
+            usage=lambda: SimpleNamespace(input_tokens=1, output_tokens=1, requests=1),
+        )
+
+
+def _write_multi_chapter_epub(path, chapters=3, paragraphs=3, words=2500):
+    """每章塞足够长的段落，逼切分器切成多块（供跨章并发峰值探针）。"""
+    book = epub.EpubBook()
+    book.set_identifier("concurrent-book")
+    book.set_title("Concurrent Book")
+    book.set_language("en")
+    items = []
+    for ci in range(1, chapters + 1):
+        body = "".join(
+            "<p>" + ("word " * words) + f" end{ci}-{pi}.</p>"
+            for pi in range(paragraphs)
+        )
+        ch = epub.EpubHtml(
+            title=f"Chapter {ci}", file_name=f"ch{ci:02d}.xhtml", lang="en"
+        )
+        ch.content = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head>'
+            f"<body>{body}</body></html>"
+        ).encode("utf-8")
+        book.add_item(ch)
+        items.append(ch)
+    book.toc = [epub.Link(ch.file_name, ch.title, ch.get_id()) for ch in items]
+    book.spine = ["nav"] + items
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    epub.write_epub(str(path), book)
+    return path
+
+
+class TestTranslateEpubProgressAndConcurrency:
+    def test_job_started_carries_prescan_chunk_totals(
+        self, sample_epub, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("auto_epub.logger.LOG_TO_FILE", False)
+        agent = _FakeChunkAgent(
+            output="<h1>标题</h1><p>译文一。</p><p>译文二。</p>", delay=0
+        )
+        translator = EpubTranslator(
+            agent=Mock(), chunk_agent=agent, cache_enabled=False
+        )
+        events = []
+        out = asyncio.run(
+            translator.translate_epub(
+                str(sample_epub),
+                "zh",
+                translate_toc=False,
+                resume=False,
+                output_file=str(tmp_path / "out.epub"),
+                progress_callback=events.append,
+            )
+        )
+        started = next(e for e in events if e.type == "job_started")
+        done = [e for e in events if e.type == "chapter_done"]
+        assert started.payload["total_chunks"] >= 1
+        assert started.payload["chapter_chunk_totals"] == {
+            "1": done[0].payload["total_chunks"]
+        }
+        assert started.payload["total_chunks"] == sum(
+            e.payload["total_chunks"] for e in done
+        )
+        assert (tmp_path / "out.epub").exists() or out
+
+    def test_chapter_concurrency_peak_capped_by_semaphore(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("auto_epub.logger.LOG_TO_FILE", False)
+        book_path = _write_multi_chapter_epub(tmp_path / "big.epub")
+        agent = _FakeChunkAgent()
+        translator = EpubTranslator(
+            agent=Mock(), chunk_agent=agent, cache_enabled=False
+        )
+        events = []
+
+        async def run():
+            return await translator.translate_epub(
+                str(book_path),
+                "zh",
+                translate_toc=False,
+                resume=False,
+                output_file=str(tmp_path / "big-out.epub"),
+                progress_callback=events.append,
+                concurrency=3,
+            )
+
+        asyncio.run(run())
+        assert agent.peak <= 3
+        assert agent.peak >= 2  # 确有重叠，不是串行冒充
+        started = next(e for e in events if e.type == "job_started")
+        assert started.payload["total_chunks"] >= 3
+        attempts = [e for e in events if e.type == "chunk_attempt" and e.payload["ok"]]
+        assert len(attempts) >= 3
+
+    def test_concurrent_books_write_separate_log_files(
+        self, sample_epub, tmp_path, monkeypatch
+    ):
+        """两个并发 translate_epub（假 Agent）日志行不串文件。"""
+        log_dir = tmp_path / "logs"
+        monkeypatch.setattr("auto_epub.logger.LOG_DIR", log_dir)
+        monkeypatch.setattr("auto_epub.logger.LOG_TO_FILE", True)
+        alpha = tmp_path / "alpha.epub"
+        beta = tmp_path / "beta.epub"
+        shutil.copy(sample_epub, alpha)
+        shutil.copy(sample_epub, beta)
+
+        def make(book_path, out_name):
+            tr = EpubTranslator(
+                agent=Mock(),
+                chunk_agent=_FakeChunkAgent(
+                    output="<h1>标题</h1><p>译文一。</p><p>译文二。</p>", delay=0.02
+                ),
+                cache_enabled=False,
+            )
+            return tr.translate_epub(
+                str(book_path),
+                "zh",
+                translate_toc=False,
+                resume=False,
+                output_file=str(tmp_path / out_name),
+            )
+
+        async def run_both():
+            await asyncio.gather(
+                make(alpha, "alpha-out.epub"), make(beta, "beta-out.epub")
+            )
+
+        asyncio.run(run_both())
+        alpha_logs = sorted(log_dir.glob("alpha_*.log"))
+        beta_logs = sorted(log_dir.glob("beta_*.log"))
+        assert alpha_logs and beta_logs
+        assert "日志开始: alpha" in alpha_logs[0].read_text(encoding="utf-8")
+        assert "日志开始: beta" in beta_logs[0].read_text(encoding="utf-8")
+        assert "beta" not in alpha_logs[0].read_text(encoding="utf-8").splitlines()[0]

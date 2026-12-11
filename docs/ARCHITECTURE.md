@@ -256,6 +256,8 @@ pydantic-ai 在 `_agent_graph.py` 里对一个响应内的多个 tool call 走 `
 `CacheManager` 用 `threading.RLock` 串行化进度读写，`_save_locked` 先写 `{key}.json.{pid}.tmp` 再 `os.replace`（`write_text` 会先截断，交错写入就会撕裂文件）。跨调用的改动走 `update_progress(cache_key, mutate)`，把改动塞进同一个临界区；单独 `load_progress` → 改 → `save_progress` 的写法会丢更新，已从代码里清除。
 `load_progress` 另外容忍历史遗留的尾部残留：用 `raw_decode` 取首个完整文档并立刻重写成干净文件。
 
+**书内并发（章×块）只改调度、不改判定（2026-12-11 实施）。** `translate_epub(concurrency=1)` 默认全串行、与旧行为逐字节一致；`>1` 时 pending 章节并行起任务、章内按块号分波（每波至多 `concurrency` 块），全书共享一个 `asyncio.Semaphore` 只包住真正发请求的那一段（在 `chunk_started` 发射处获取、结果回来释放，钳 [1,16]）——波次只是「同时发起」策略，信号量才是硬上限。并发安全边界逐项论证过：`chunk_translations/glossary/chunk_attempts` 只在 await 点切换、同步段赋值，同一 `CacheManager` 实例的进度读改写全程在锁内、块文件按内容哈希分路径，同一本书内并行安全；多个 `CacheManager` 实例同 `cache_key` 并行仍不安全（进度临时名含 pid、无跨实例锁），所以书与书之间仍串行（Web `WEB_JOB_CONCURRENCY=1`），多书并行须先修临时名唯一化（改进方案 P3）。接力包在并发分支走冻结降级（仅 `concurrency>1`）：上一块译文同波不可见时改带纯原文侧接缝（上一块原文尾+当前块原文头，明示不要翻译）、风格锚点只带原文份、术语取波次快照（新术语下波才全章可见）——这是并发唯一可感知的质量代价，串行提示词构造一字不改。
+
 **章节是否落盘由 `finalize_chapter` 的返回值决定，不再回读进度文件。**
 旧实现在 run 结束后用 `_is_chapter_done` 回读进度来判断这一章成没成，于是进度文件损坏或被删时每章都会被判成"未落盘"而白白耗尽重试次数（当时的兜底是退回 `ctx.saved_chapters`）。现在保存动作本身在 Python 侧，`finalize_chapter` 直接返回 `(是否完整, 说明)`，判定不依赖任何外部状态。`ctx.saved_chapters` 仍在保存成功时登记，但已没有读取方，属于留待清理的遗留字段。
 
@@ -357,9 +359,9 @@ client.py 中显式设置 `extra_body={"thinking": {"type": "disabled"}}`，兼�
    ├─ 创建 EpubContext
    └─ 回填已完成章节的译文（缓存内容缺失的章节会被踢回待翻译）
    ↓
-4. 逐章循环（Python 控制）
-   ├─ ctx.prepare_chapter(index)        # 切分一次，章级重试不重切
-   ├─ translate_chapter_chunks()        # 块循环，每块一次独立 run
+4. 逐章循环（Python 控制；concurrency>1 时章节并行 + 章内分波，信号量兜底在飞上限，见「并发与持久化」）
+   ├─ ctx.prepare_chapter(index)        # 切分一次，章级重试不重切（count_chunks 只读预扫描同源）
+   ├─ translate_chapter_chunks()        # 块循环/波次，每块一次独立 run
    │    └─ 每块：查块缓存 → 命中即跳过；未命中则
    │       build_chunk_prompt(原文 + 接力包) → chunk_agent.run_stream()
    │       → clean_model_html → split_terms_block → validate_chunk
@@ -435,7 +437,7 @@ client.py 中显式设置 `extra_body={"thinking": {"type": "disabled"}}`，兼�
 - 每次模型响应的 `finish_reason` 序列（归一化值 + 括号内供应商原值）。`length` 是输出被 `max_tokens` 截断的直接证据，出现时额外打一条 WARN 并提示控制台；读法见"关于 `finish_reason=length` 的正确读法"
 - 每次 `finalize_chapter` 拒绝保存的原因、判定不完整的章节和块号
 
-`get_logger()` 是模块级单例——`agent_tools.py` 里的工具函数拿不到 translator 实例，只能靠模块级变量共享。
+`get_logger()` 是模块级入口——`agent_tools.py` 里的工具函数拿不到 translator 实例，只能靠模块级变量共享。自章/块并发（2026-12-11）起改为双轨：`init_logger()` 同时写入全局兜底与当前上下文的 `ContextVar`，`get_logger()` 优先取上下文（每个 asyncio 任务各用各的日志器、互不覆盖），未设时回落全局；章级尝试次数按章节号分槽（`_attempts` 字典，`_dump` 按 `ch{idx}` tag 反查），并行章节的诊断文件名不再串号。目录/图片阶段同步工具跑在 anyio 线程池里，上下文是否传播已有探针测试实测（传播，经 `anyio.to_thread` 复制 contextvars）——这也是多书并行（P3）唯一还差的前置实测里已过的一关。
 
 控制台输出详细程度由 `ConsoleLevel` 分级控制，**文件日志不受等级影响，始终记录完整信息**：
 
@@ -480,17 +482,17 @@ client.py 中显式设置 `extra_body={"thinking": {"type": "disabled"}}`，兼�
 | 文件 | 覆盖 |
 |------|------|
 | `tests/test_models.py` | 四个 Pydantic 模型的默认值、序列化往返 |
-| `tests/test_settings.py` | 红线 10（INPUT/OUTPUT_MAX_TOKENS）、重试常量、标签比例阈值、提示词占位符、`migrate_legacy_dir` 边界规则 |
+| `tests/test_settings.py` | 红线 10（INPUT/OUTPUT_MAX_TOKENS）、重试常量、标签比例阈值、提示词占位符、`migrate_legacy_dir` 边界规则、Web 并发默认值（块默认 3 / 书仍串行 1） |
 | `tests/test_config.py` | `_ModelProvider` 与 `.env` 加载入口 |
 | `tests/test_cache_manager.py` | `_decode` 尾部残留容忍（进程内缓存撕裂修复口径）；文件型用例待沙箱放开后补齐 |
-| `tests/test_logger.py` | ConsoleLevel 分级、chunk_result 结构化 JSON 行、finish_reason 只看最后一条响应、usage/details 提取、每次工具调用一行 |
+| `tests/test_logger.py` | ConsoleLevel 分级、chunk_result 结构化 JSON 行、finish_reason 只看最后一条响应、usage/details 提取、每次工具调用一行、ContextVar 日志隔离（双任务、并行章尝试号不串、anyio 线程传播实测） |
 | `tests/test_epub_tools.py` | 语言元数据读写、章节/导航文档按内容识别（page-list / landmarks 不参与翻译）、xml 解析器保留 `<head>`、**分块器拼接恒等**（所有块拼回等于原 body 内容）、单 `<section>` 包裹整章时下钻切开 |
-| `tests/test_chunk_translator.py` | clean_model_html 剥围栏/前言、边界标记不以 `<` 开头的原因、术语块摘除与幻觉键核对、接力包优先级（接缝 > 术语 > 风格锚点）与硬上限砍断、validate_chunk 全分支（配平不做检查、内联只告警、img 计块级）、缓存命中 / 无文本透传 / 额度用尽三条零 API 分支（红线 6、8、9） |
-| `tests/test_agent_tools.py` | 标签计数两口径一致性、目录 collect↔apply 严格同序、EpubContext 状态机（乱序写入按块号还原、thin_chunks 只看块级、`prepare_chapter` **不重置 attempts**）、merge_glossary 先到先得并走 update_progress、finalize_chapter 保存闸门（有 pending 块拒绝且不写进度、判定不完整照写 book 但不进 completed） |
-| `tests/test_translator.py` | 待译章节过滤（匹配键是 `get_id()`）、输出路径生成、失败章节幂等标记、缓存恢复与"缺失即踢回重译"、chunk_agent 惰性创建只建一次 |
+| `tests/test_chunk_translator.py` | clean_model_html 剥围栏/前言、边界标记不以 `<` 开头的原因、术语块摘除与幻觉键核对、接力包优先级（接缝 > 术语 > 风格锚点）与硬上限砍断、并发接力包降级（纯原文接缝/波次术语快照/风格锚点单份）、validate_chunk 全分支（配平不做检查、内联只告警、img 计块级）、缓存命中 / 无文本透传 / 额度用尽三条零 API 分支（红线 6、8、9）、`chunk_started` 只在真发请求时发、波次调度在飞峰值探针 |
+| `tests/test_agent_tools.py` | 标签计数两口径一致性、目录 collect↔apply 严格同序、EpubContext 状态机（乱序写入按块号还原、thin_chunks 只看块级、`prepare_chapter` **不重置 attempts**、`count_chunks` 预扫描只读且与正式切分同值）、merge_glossary 先到先得并走 update_progress、finalize_chapter 保存闸门（有 pending 块拒绝且不写进度、判定不完整照写 book 但不进 completed） |
+| `tests/test_translator.py` | 待译章节过滤（匹配键是 `get_id()`）、输出路径生成、失败章节幂等标记、缓存恢复与"缺失即踢回重译"、chunk_agent 惰性创建只建一次、concurrency 钳制、`job_started` 预扫描块总数、跨章并发峰值不超配置且确有重叠、双任务并发日志不串文件 |
 | `tests/test_client.py` | 两个 Agent 工厂的系统提示词占位符替换、**工具集清点**：目录/图片工具齐全且章节级工具没有复活 |
-| `tests/test_cli.py` | `-q` 与 `-v` 互斥、扩展名校验顺序、clear 缺 `-l` 报错、version 输出；`web` 命令缺 extra / 缺前端构建产物时的拒绝提示 |
-| `tests/test_web.py` | Web 后端（假 translator 注入）：供应商掩码与原子落盘、整批上传校验与去重、同书同语言活跃任务 409、状态机终态派生（部分完成）、取消→续译、SSE 事件序列、任务库重启恢复 |
+| `tests/test_cli.py` | `-q` 与 `-v` 互斥、扩展名校验顺序、clear 缺 `-l` 报错、version 输出；`web` 命令缺 extra / 缺前端构建产物时的拒绝提示、`--concurrency` 透传与串行默认 |
+| `tests/test_web.py` | Web 后端（假 translator 注入）：供应商掩码与原子落盘、整批上传校验与去重、同书同语言活跃任务 409、状态机终态派生（部分完成）、取消→续译、SSE 事件序列、块计数首次通过去重、并发快照默认与覆盖、events/history 增量、运行中日志（stored stem glob + 首事件回填）、存量库原地迁移、回环 CORS、任务库重启恢复 |
 | `tests/test_concurrent_manager.py` | 未投入主流程的并发控制器公共行为：结果保序、单任务异常被捕获不炸整批、max_workers 串行上限 |
 
 **写新测试的约定：** 行为断言经由公共接口（同 TDD 原则），不断言私有实现细节；凡属上面红线表里的不变量，改动时必须有对应测试先红后绿。
@@ -506,7 +508,7 @@ client.py 中显式设置 `extra_body={"thinking": {"type": "disabled"}}`，兼�
 
 ### 2. 并发翻译
 
-`concurrent_manager.py` 已提供 asyncio 并发控制和速率限制，但当前流程是串行的。块级 run 之间没有 message history，天然适合并发——挡在前面的是两件事：接力包要读上一块的译文（可以退化成只带术语和风格锚点），以及 `EpubContext.chunk_translations` / `glossary` 现在没有并发写保护。进度文件那一侧已经在锁内原子写入，术语表需要合并策略。
+已实施书内并发（2026-12-11，见「并发与持久化」新增的并发条目与改进方案的实施记录）：引擎 `concurrency` 参数（默认 1 串行）+ 全书信号量 + 章并发/块波次 + 接力包降级规则，CLI `--concurrency`、Web 任务快照（默认 3）同步接线。剩下的只有多书并行：需先修 `CacheManager` 跨实例临时名唯一化，再把 Web 书级并发（`WEB_JOB_CONCURRENCY`）放开，列为改进方案 P3。`concurrent_manager.py` 仍未接入主流程（那是另一套通用并发容器，与本条的信号量调度不是一回事）。
 
 ### 3. 添加新工具
 
@@ -527,7 +529,13 @@ def translate_metadata(ctx: RunContext[EpubContext]) -> str:
 
 **分层：** 浏览器 → Next.js（`web/`，App Router + TypeScript，端口 **3496**）→ 同源 rewrites 转发 `/api/*` → FastAPI 后端（`auto_epub/web/`，端口 **6680**，只绑 127.0.0.1、无鉴权）→ 现有翻译引擎。启动入口是 CLI 的 `web` 子命令（`python main.py web`：同进程 uvicorn + 子进程 `next start` 跑预构建产物；不用 standalone `server.js`，因 Windows pnpm 符号链接下其启动 `stat` 报 EPERM），依赖走 optional extra `web`（`fastapi`/`uvicorn`/`python-multipart`/`httpx`），纯 CLI 安装不受影响。前端只是翻译的遥控器：切分、块循环、校验、缓存、写盘时机全部仍在 Python 侧，Web 层没有第二套实现。
 
-**【Web 不变量】批量任务全局串行（单 worker）。** 时间戳日志器是模块单例（`init_logger` 每本书覆盖全局），多本书并行翻译会互相踩日志状态，且每本新建的 `CacheManager` 实例对同一 `cache_key` 的并发写没有跨实例锁。放开并行前必须先把日志器改成实例/上下文传递并单独评审——这也是「未来扩展方向 2. 并发翻译」的前置条件，Web 的串行队列不算对它的解法。
+**【Web 不变量】书籍之间全局串行（单 worker），书内可并发。** 日志器单例这一关已过（ContextVar 上下文隔离 + 章号分槽 + anyio 线程传播实测，见「诊断日志」），书仍串行是刻意收窄：每本新建的 `CacheManager` 实例对同一 `cache_key` 没有跨实例锁、进度临时名含 pid，多书并行前须先唯一化（改进方案 P3）。本期放开的是书内章×块并发：任务行快照 `concurrency`（新建表单 > `settings.WEB_CHUNK_CONCURRENCY` 默认 3），worker 透传给引擎，引擎全书信号量兜在飞上限；验证日志隔离/峰值上限的探针测试在 `test_translator`/`test_chunk_translator`。
+
+**块级进度口径（2026-12-11 修复「单章多块恒 0%」）。** 开跑前 `EpubContext.count_chunks` 只读预扫描 pending 章节块数（与 `prepare_chapter` 同源切分、确定性纯函数，计数必一致；只在有人听进度时扫，失败记 0 不中断），`job_started` 带 `total_chunks/chapter_chunk_totals`；任务库 `completed_chunks/total_chunks` 两列建任务时 0、开跑清零，worker 按 `(章,块)` 首次通过去重累加（失败不计、缓存命中与透传计入），只做展示绝不参与终态判定。存量 `jobs.db` 靠 `PRAGMA table_info` + `ALTER TABLE ADD COLUMN` 原地迁移。每次模型调用前另发 `chunk_started` 事件（零 API 分支不发），前端阶段文案「第 X 章 · 块 i/n · 第 k 次尝试」就靠它。页面主进度条用块口径、章口径保留为副信息；批次头部只要有任一进行中的书没有块数据就整批回落章口径（避免口径切换跳变）。
+
+**实时显示三保险与 SSE 直连定案（2026-12-11 实测）。** 事件落库本来就及时，断点在两处末端：①日志端点运行中按展示名 stem glob，找不到按 `library/{sha}` stem 命名的日志——已改为回填优先（worker 在首个 `job_started` 就回填 `log_file`）→ 按存储路径 stem（截 60 字符与 logger 对齐）→ 展示名兜底；②Next rewrites 对 SSE 的缓冲——探针实测：同一假长任务直连 6680 约 1 秒一帧逐帧到达、经 3496 代理 8 秒零帧，坐实缓冲后浏览器 SSE 改直连后端（`NEXT_PUBLIC_AUTO_EPUB_API_URL` 基址，缺省 `127.0.0.1:6680`，构建期注入；非默认 API 端口需在 build 前设它，否则回落轮询）。后端 CORS 只放行回环正则来源（见安全边界）。双通道常开兜底：SSE + `GET /events/history` 3 秒轮询按 seq 去重合并，终态事件（`job_done/job_failed/job_cancelled`，旧 hook 误用状态名导致关流失效）到达且历史追平后停轮询显示「已结束」。
+
+**【Web 传输坑】rewrites 的两个构建期/默认上限（2026-12-11 大书上传定案）。** ①Next 的 `experimental.middlewareClientMaxBodySize` 默认 10MB：超过的请求体只转发前 10MB 就截断，代理等不到完整请求、`socket hang up`、30 秒后回 500，任务行根本不会生成——「>10MB 的书不行」的真身。已在 `web/next.config.ts` 放宽到 `200mb` 与后端 `MAX_UPLOAD_BYTES` 对齐（实测 12MB 经代理 0.4 秒 201；改一处必须同步另一处）。②rewrites 的后端目标地址在 `next build` 时就烘焙进产物，`next start` 时改环境变量无效：用非默认 `--api-port` 必须以 `AUTO_EPUB_API_URL` 指向目标端口重新构建前端，CLI 启动时有提示。SSE 直连基址（`NEXT_PUBLIC_*`）同理是构建期注入。
 
 **供应商注入（向后兼容加参数）：** `ModelProviderConfig` + `get_model_provider(override)` 三项全必填校验（错误不回显 Key 值）；`create_translator/create_*_agent(provider=...)` 把同一份配置同时灌进两个 Agent（保持两边预算一致）。None 时回落 `~/.auto-epub/.env`，CLI 行为不变。Web 档案存 `~/.auto-epub/providers.json`（原子写，照抄缓存手法），任务创建时钉住 `provider_id` 并快照 `base_url/model`，运行中改档案不影响已排队任务；所有响应只给掩码 Key。
 
@@ -537,7 +545,7 @@ def translate_metadata(ctx: RunContext[EpubContext]) -> str:
 
 **两份状态别混：** Web 队列状态在 `~/.auto-epub/web/jobs.db`（SQLite），翻译进度仍在既有缓存 JSON，两边谁也不写对方（红线 5）。上传原件按内容 SHA-256 存 `web/library/{sha256}.epub`——落盘名的稳定性是缓存键（绝对路径+语言）能命中续传的前提，随机临时路径会直接打碎断点续传。任务终态从引擎事件派生（`completed == total` 才算完成，部分章节失败是 `completed_with_failures` 且译本可下载但必须告警）。同一「sha256+语言」只允许一个活跃任务，挡的是同缓存键双写。
 
-**安全边界：** 仅回环、无鉴权，API Key 明文存后端（与 `.env` 同一信任级别）但永不回传前端；页面不渲染任何书籍 HTML，日志/事件一律转义展示。把端口转到局域网/公网即等于把 Key 与书库敞开——LAN 化必须先加鉴权单独立项。
+**安全边界：** 仅回环、无鉴权，API Key 明文存后端（与 `.env` 同一信任级别）但永不回传前端；页面不渲染任何书籍 HTML，日志/事件一律转义展示。把端口转到局域网/公网即等于把 Key 与书库敞开——LAN 化必须先加鉴权单独立项。SSE 直连带来的 CORS 只放行 `^https?://(localhost|127\.0\.0\.1)(:\d+)?$`：本机任意进程本来就能直连 6680、页面不发 Key（Key 只在后端），正则回环不新增暴露面；放行 `*` 则等于让任何网站的 JS 调本机无鉴权 API，正是这条边界要挡的。
 
 ## 总结
 

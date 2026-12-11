@@ -61,6 +61,36 @@ class TestWebCommand:
         assert "node_modules" in bin_path.parts
 
 
+class TestTranslateConcurrency:
+    def test_concurrency_option_passed_to_translator(self, tmp_path, monkeypatch):
+        from unittest.mock import AsyncMock, Mock
+
+        book = tmp_path / "book.epub"
+        book.write_bytes(b"fake")
+        translator = Mock()
+        translator.translate_epub = AsyncMock(return_value="out.epub")
+        monkeypatch.setattr(cli, "create_translator", lambda **_kw: translator)
+
+        result = runner.invoke(
+            app, ["translate", str(book), "-l", "zh", "--concurrency", "3"]
+        )
+        assert result.exit_code == 0, result.output
+        assert translator.translate_epub.call_args.kwargs["concurrency"] == 3
+
+    def test_concurrency_defaults_to_serial(self, tmp_path, monkeypatch):
+        from unittest.mock import AsyncMock, Mock
+
+        book = tmp_path / "book.epub"
+        book.write_bytes(b"fake")
+        translator = Mock()
+        translator.translate_epub = AsyncMock(return_value="out.epub")
+        monkeypatch.setattr(cli, "create_translator", lambda **_kw: translator)
+
+        result = runner.invoke(app, ["translate", str(book), "-l", "zh"])
+        assert result.exit_code == 0, result.output
+        assert translator.translate_epub.call_args.kwargs["concurrency"] == 1
+
+
 class TestVersionCommand:
     def test_prints_version_and_repo(self):
         result = runner.invoke(app, ["version"])

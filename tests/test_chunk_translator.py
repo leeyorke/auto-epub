@@ -5,6 +5,7 @@
 """
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -24,6 +25,7 @@ from auto_epub.chunk_translator import (
     has_translatable_text,
     parse_terms_block,
     split_terms_block,
+    translate_chapter_chunks,
     translate_one_chunk,
     validate_chunk,
 )
@@ -217,6 +219,52 @@ class TestBuildCarryover:
         monkeypatch.setattr(ct, "CARRYOVER_MAX_TOKENS", 1)
         assert build_carryover(ctx, 1, 1) == ""
 
+    def test_parallel_seam_uses_adjacent_source_within_wave(self):
+        """波内上一块译文不可见：接缝降级为纯原文两侧，绝不伪造译文尾。"""
+        ctx = make_context({1: ["<p>alpha tail words</p>", "<p>beta head words</p>"]})
+        # 即使上一块译文此刻已在字典里（并发下是同波伙伴），也不许冒充接缝
+        ctx.chunk_translations[1][0] = "<p>上块译文不该出现</p>"
+        text = build_carryover(ctx, 1, 1, parallel_context=True, wave_chunks={0, 1})
+        assert "相邻原文" in text
+        assert "不要翻译" in text
+        assert "alpha tail words" in text
+        assert "beta head words" in text
+        assert "上块译文不该出现" not in text
+        assert "译文尾部" not in text
+
+    def test_parallel_seam_outside_wave_uses_real_translation(self):
+        """上一块不在本波（波次边界）时带真实译文接缝，与串行一致。"""
+        ctx = make_context({1: ["<p>prev</p>", "<p>cur</p>"]})
+        ctx.chunk_translations[1][0] = "<p>真实上块译文</p>"
+        text = build_carryover(ctx, 1, 1, parallel_context=True, wave_chunks={1, 2})
+        assert "上一块的结尾" in text
+        assert "真实上块译文" in text
+
+    def test_parallel_style_anchor_source_only_in_first_wave(self):
+        chunks = ["<p>first chunk source</p>", "<p>second</p>", "<p>third</p>"]
+        ctx = make_context({1: chunks})
+        ctx.chunk_translations[1][0] = "<p>首块译文不该出现</p>"
+        text = build_carryover(ctx, 1, 2, parallel_context=True, wave_chunks={0, 1, 2})
+        assert "本章开头的原文" in text
+        assert "first chunk source" in text
+        assert "首块译文不该出现" not in text
+        assert "本章开头的译法" not in text
+
+    def test_parallel_glossary_uses_wave_snapshot(self):
+        """术语取波次快照：落快照之后进表的词本波不可见，下波才可见。"""
+        ctx = make_context({1: ["<p>Julien walks</p>"]})
+        ctx.glossary = {"Julien": "于连·新译名"}
+        text = build_carryover(
+            ctx,
+            1,
+            0,
+            parallel_context=True,
+            glossary_snapshot={"Julien": "于连·快照译名"},
+            wave_chunks={0},
+        )
+        assert "于连·快照译名" in text
+        assert "于连·新译名" not in text
+
 
 class TestBuildChunkPrompt:
     def _ctx(self):
@@ -409,9 +457,10 @@ class TestChunkProgressCallback:
                     agent, ctx, 1, 0, 1, progress_callback=events.append
                 )
             )
-        assert len(events) == 1
-        assert events[0].payload["ok"] is False
-        assert events[0].payload["reason"] == "任务已取消"
+        # 发起请求前先有一条 chunk_started，随后才是取消留痕的那次 chunk_attempt
+        assert [e.type for e in events] == ["chunk_started", "chunk_attempt"]
+        assert events[1].payload["ok"] is False
+        assert events[1].payload["reason"] == "任务已取消"
         agent.run.assert_called_once()
 
     def test_raising_callback_does_not_break_translation(self):
@@ -426,3 +475,106 @@ class TestChunkProgressCallback:
         )
         assert done is True
         assert ctx.chunk_translations[1][0] == "</section></div>"
+
+
+class _PeakTrackingAgent:
+    """假块 Agent：在 run 里自增在飞计数并记录峰值（调度上限的验收探针）。"""
+
+    def __init__(self, output="<p>译文块。</p>", delay=0.05):
+        self.output = output
+        self.delay = delay
+        self.in_flight = 0
+        self.peak = 0
+        self.prompts = []
+
+    async def run(self, prompt, **_kwargs):
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        self.prompts.append(prompt)
+        try:
+            await asyncio.sleep(self.delay)
+        finally:
+            self.in_flight -= 1
+        return SimpleNamespace(
+            output=self.output,
+            all_messages=lambda: [],
+            usage=lambda: SimpleNamespace(input_tokens=1, output_tokens=1, requests=1),
+        )
+
+
+class TestChunkStartedEvent:
+    def test_model_attempt_emits_started_before_attempt(self):
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = ["<p>Hello world.</p>"]
+        agent = _PeakTrackingAgent(output="<p>你好世界。</p>", delay=0)
+        events = []
+
+        done = asyncio.run(
+            translate_one_chunk(agent, ctx, 1, 0, 1, progress_callback=events.append)
+        )
+        assert done is True
+        assert [e.type for e in events] == ["chunk_started", "chunk_attempt"]
+        assert events[0].payload == {
+            "chapter": 1,
+            "chunk": 0,
+            "total_chunks": 1,
+            "attempt": 1,
+        }
+
+    def test_zero_api_branches_do_not_emit_started(self):
+        # 缓存命中 / 透传 / 额度耗尽不发请求：只有 chunk_attempt，无 chunk_started
+        ctx = _context_for_translate()
+        cache = Mock()
+        cache.load_chunk.return_value = "<p>缓存译文</p>"
+        ctx.cache_manager = cache
+        ctx.chapter_chunks[1] = ["<p>Hello</p>"]
+        events = []
+        asyncio.run(
+            translate_one_chunk(Mock(), ctx, 1, 0, 1, progress_callback=events.append)
+        )
+        assert [e.type for e in events] == ["chunk_attempt"]
+
+
+class TestTranslateChapterChunksConcurrency:
+    def test_wave_peak_never_exceeds_concurrency_and_results_complete(self):
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = [
+            f"<p>Sentence number {i} with several words.</p>" for i in range(6)
+        ]
+        ctx.chunk_translations[1] = {}
+        agent = _PeakTrackingAgent()
+        events = []
+
+        async def run():
+            return await translate_chapter_chunks(
+                agent,
+                ctx,
+                1,
+                6,
+                progress_callback=events.append,
+                concurrency=3,
+                semaphore=asyncio.Semaphore(3),
+            )
+
+        passed, total = asyncio.run(run())
+        assert (passed, total) == (6, 6)
+        # 硬上限：信号量兜底从不超 3；且确有重叠（不是串行冒充并发）
+        assert agent.peak <= 3
+        assert agent.peak >= 2
+        # 每块译文齐全且按块号拼装（完成顺序不影响装配）
+        assert ctx.assembled_translation(1) == "<p>译文块。</p>" * 6
+        started = [e for e in events if e.type == "chunk_started"]
+        attempts = [e for e in events if e.type == "chunk_attempt"]
+        assert len(started) == 6
+        assert len(attempts) == 6
+        assert all(e.payload["ok"] for e in attempts)
+
+    def test_serial_path_still_sequential_by_default(self):
+        ctx = _context_for_translate()
+        ctx.chapter_chunks[1] = ["<p>One.</p>", "<p>Two.</p>"]
+        ctx.chunk_translations[1] = {}
+        agent = _PeakTrackingAgent(delay=0.01)
+
+        passed, total = asyncio.run(translate_chapter_chunks(agent, ctx, 1, 2))
+        assert (passed, total) == (2, 2)
+        assert agent.peak == 1

@@ -229,6 +229,35 @@ class EpubContext:
         per_chapter[chunk_index] = per_chapter.get(chunk_index, 0) + 1
         return per_chapter[chunk_index]
 
+    def _read_chapter_chunks(self, chapter_index: int) -> List[str]:
+        """只读地取出并切分某章原文（不写任何状态、不落日志）
+
+        prepare_chapter（正式翻译）与 count_chunks（开跑前预扫描）共用这一份
+        「解码 + 切分」：切分器是确定性纯函数，同一原文必然切出同一组块，
+        所以预扫描的计数与正式块数必然一致。
+        """
+        chapter = self.chapters[chapter_index - 1]
+        data = chapter.get_content()
+        if not data:
+            return []
+
+        try:
+            content = data.decode("utf-8", errors="ignore")
+        except Exception as e:
+            get_logger().error(f"章节 {chapter_index} 解码失败: {type(e).__name__}")
+            return []
+
+        return list(EpubTools.split_html_content(content))
+
+    def count_chunks(self, chapter_index: int) -> int:
+        """预扫描某章会被切成多少块（只读，供进度分母统计）
+
+        不碰 chapter_chunks / chunk_translations，也不在日志里留行——正式
+        翻译时 prepare_chapter 照旧切分并记录分块尺寸，这里多花的只是秒级
+        本地 CPU（切分不联网）。内容为空/解码失败时返回 0。
+        """
+        return len(self._read_chapter_chunks(chapter_index))
+
     def prepare_chapter(self, chapter_index: int) -> int:
         """切分章节内容并重置该章状态，返回分块数。
 
@@ -245,18 +274,9 @@ class EpubContext:
         self.chunk_translations[chapter_index] = {}
         self.incomplete_chapters.pop(chapter_index, None)
 
-        chapter = self.chapters[chapter_index - 1]
-        data = chapter.get_content()
-        if not data:
+        chunks = self._read_chapter_chunks(chapter_index)
+        if not chunks:
             return 0
-
-        try:
-            content = data.decode("utf-8", errors="ignore")
-        except Exception as e:
-            get_logger().error(f"章节 {chapter_index} 解码失败: {type(e).__name__}")
-            return 0
-
-        chunks = EpubTools.split_html_content(content)
         self.chapter_chunks[chapter_index] = list(chunks)
 
         # 分块尺寸是定位"输出被截断"类失败的关键证据，逐块记录

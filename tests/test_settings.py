@@ -29,6 +29,8 @@ from auto_epub.settings import (
     TIMEOUT,
     TRANSLATE_IMAGES,
     TRANSLATE_TOC,
+    WEB_CHUNK_CONCURRENCY,
+    WEB_JOB_CONCURRENCY,
 )
 
 
@@ -54,6 +56,13 @@ class TestTokenLimits:
         # Should be less than output tokens but enough for context
         assert CARRYOVER_MAX_TOKENS < OUTPUT_MAX_TOKENS
         assert CARRYOVER_MAX_TOKENS > 500
+
+
+class TestWebConcurrencySettings:
+    def test_web_chunk_concurrency_default_is_three_books_still_serial(self):
+        # 书内块/章并发默认 3（Web 表单可覆盖）；书级仍串行 1（多书并行是 P3）
+        assert WEB_CHUNK_CONCURRENCY == 3
+        assert WEB_JOB_CONCURRENCY == 1
 
 
 class TestRetrySettings:

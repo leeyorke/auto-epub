@@ -30,6 +30,7 @@ export default function NewBatchPage() {
   const [translateToc, setTranslateToc] = useState(true);
   const [translateImages, setTranslateImages] = useState(false);
   const [resume, setResume] = useState(true);
+  const [concurrency, setConcurrency] = useState(3);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,6 +81,7 @@ export default function NewBatchPage() {
     form.append("translate_toc", String(translateToc));
     form.append("translate_images", String(translateImages));
     form.append("resume", String(resume));
+    form.append("concurrency", String(concurrency));
 
     setBusy(true);
     try {
@@ -202,6 +204,24 @@ export default function NewBatchPage() {
               </option>
             ))}
           </select>
+        </div>
+
+        <div className="field">
+          <label htmlFor="concurrency">并发数</label>
+          <select
+            id="concurrency"
+            value={concurrency}
+            onChange={(e) => setConcurrency(Number(e.target.value))}
+          >
+            <option value={1}>串行（1，完全一致的旧行为）</option>
+            <option value={2}>2</option>
+            <option value={3}>3（推荐）</option>
+            <option value={5}>5</option>
+          </select>
+          <p className="muted" style={{ marginTop: "0.35rem" }}>
+            越高越快、越吃供应商额度；频繁被限流时调回 1 或 2。并发时章节/块并行
+            翻译，术语一致性靠后波次收敛；要完全一致请选串行 1。
+          </p>
         </div>
 
         <div className="checkbox-row">

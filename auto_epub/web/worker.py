@@ -1,7 +1,9 @@
-"""单 worker 任务队列：FIFO 串行执行书籍翻译（并发上限写死 1）。
+"""单 worker 任务队列：FIFO 串行执行书籍翻译（书级并发写死 1）。
 
-串行不是临时限制：日志器是模块单例，多任务并行会互相覆盖全局日志状态；
-放开并行前必须先把日志器改成实例传递并单独立项（见 docs/webui-feature.md）。
+书与书之间仍全局串行：不是日志单例挡着了（那关已用 ContextVar 隔离），而是
+多书并行还欠缓存临时名唯一化与日志线程传播实测，列在改进方案 P3。
+本期放开的是「书内并发」：每本任务按其 concurrency 快照（表单 >
+settings.WEB_CHUNK_CONCURRENCY）把块/章并行交给引擎（信号量兜底在飞上限）。
 本文件只管队列、取消与事件转发，不碰任何翻译逻辑。
 """
 
@@ -12,6 +14,7 @@ from typing import Callable, Dict, Optional, Set
 
 from ..config import ModelProviderConfig, get_model_provider
 from ..models import ProgressEvent
+from ..settings import WEB_CHUNK_CONCURRENCY
 from .providers import ProviderStore
 from .store import TERMINAL_STATUSES, JobStore
 
@@ -168,12 +171,24 @@ class JobWorker:
             # 起始完成数按差值预置，总进度才不回退。
             run_state["completed"] = max(total - pending, 0)
             run_state["total"] = total
-            self.store.update_job(
-                job_id,
-                total_chapters=total,
-                completed_chapters=run_state["completed"],
-                current_stage=None,
-            )
+            # 块口径分母 = 本轮待翻块数（引擎开跑前预扫描）；缺失时 0（老引擎
+            # 兼容），前端回落章口径。本轮已过块集合清零，计数按首次通过去重。
+            run_state["passed_chunks"] = set()
+            fields: dict = {
+                "total_chapters": total,
+                "completed_chapters": run_state["completed"],
+                "total_chunks": int(payload.get("total_chunks") or 0),
+                "completed_chunks": 0,
+                "current_stage": None,
+            }
+            # 日志文件在首个事件时就回填（不等整本结束的 finally）：运行中
+            # 日志端点靠它（与按存储 stem 的 glob 兜底构成双保险）
+            translator = run_state.get("translator")
+            logger = getattr(translator, "logger", None) if translator else None
+            log_file = getattr(logger, "log_file", None) if logger else None
+            if log_file:
+                fields["log_file"] = str(log_file)
+            self.store.update_job(job_id, **fields)
         elif event_type == "chapter_started":
             self.store.update_job(
                 job_id,
@@ -183,6 +198,14 @@ class JobWorker:
                 current_chunk=None,
                 current_total_chunks=None,
             )
+        elif event_type == "chunk_started":
+            self.store.update_job(
+                job_id,
+                current_stage="chapters",
+                current_chapter=payload.get("chapter"),
+                current_chunk=payload.get("chunk"),
+                current_total_chunks=payload.get("total_chunks"),
+            )
         elif event_type == "chunk_attempt":
             self.store.update_job(
                 job_id,
@@ -190,6 +213,16 @@ class JobWorker:
                 current_chunk=payload.get("chunk"),
                 current_total_chunks=payload.get("total_chunks"),
             )
+            # 块计数分子 = 本轮首次通过校验的块数（失败不计、重试通过只计
+            # 一次、缓存命中与透传同样算「处理完毕」）。只做展示口径，
+            # 不参与终态判定（不完整章节仍不许标记完成，红线不变）。
+            if payload.get("ok"):
+                key = (payload.get("chapter"), payload.get("chunk"))
+                if key[0] is not None and key[1] is not None:
+                    passed_chunks = run_state.setdefault("passed_chunks", set())
+                    if key not in passed_chunks:
+                        passed_chunks.add(key)
+                        self.store.increment_completed_chunks(job_id)
         elif event_type == "chapter_done":
             if payload.get("ok"):
                 run_state["completed"] = run_state.get("completed", 0) + 1
@@ -215,6 +248,8 @@ class JobWorker:
             "total": 0,
             "failed_titles": [],
             "pending": 0,
+            "passed_chunks": set(),
+            "translator": None,
         }
         loop = asyncio.get_running_loop()
 
@@ -257,6 +292,16 @@ class JobWorker:
             provider = get_model_provider(profile.to_config())
 
             translator = self._translator_factory(job, provider)
+            # 晚绑定引用：job_started 回填 log_file 时回调闭包能摸到它
+            run_state["translator"] = translator
+            # 并发数是任务行快照（建任务时定格），运行中不受后续设置影响；
+            # 缺失时回落 Web 默认，引擎侧还会再钳一次 [1, 16]
+            raw_concurrency = job.get("concurrency")
+            concurrency = (
+                WEB_CHUNK_CONCURRENCY
+                if raw_concurrency is None
+                else int(raw_concurrency)
+            )
             await translator.translate_epub(
                 input_file=job["stored_path"],
                 target_language=job["target_lang"],
@@ -265,6 +310,7 @@ class JobWorker:
                 resume=bool(job["resume"]),
                 output_file=job["output_path"],
                 progress_callback=progress_callback,
+                concurrency=concurrency,
             )
             # 进度回调经 call_soon_threadsafe 投递，事件可能还在队列里：等落完，
             # 否则终态会先于最后几条 chunk 事件出现（前端按 seq 补发也能兜，但能避免就不欠）。

@@ -12,6 +12,8 @@ token 用量（含 reasoning_tokens）、结束原因、工具调用序列完整
 
 import json
 import sys
+import threading
+from contextvars import ContextVar
 from datetime import datetime
 from enum import IntEnum
 from pathlib import Path
@@ -51,6 +53,11 @@ class TranslationLogger:
             ConsoleLevel(console_level) if console_level is not None else _console_level
         )
         self.log_file: Optional[Path] = None
+        # 章级尝试次数按章节号分开记（并发章节各写各的条目，诊断文件名不串号）；
+        # 旧的单值 _attempt 只有一个槽，并行后会被别的章覆盖。
+        self._attempts: dict[int, int] = {}
+        # 同一实例被多个协程/线程并发写时，每行整行写入不撕裂（见 _write）
+        self._write_lock = threading.Lock()
         if not LOG_TO_FILE:
             return
 
@@ -70,9 +77,19 @@ class TranslationLogger:
         if not self.log_file:
             return
         stamp = datetime.now().strftime("%H:%M:%S")
+        line = f"[{stamp}] {level:<5} {message}\n"
         try:
-            with self.log_file.open("a", encoding="utf-8") as f:
-                f.write(f"[{stamp}] {level:<5} {message}\n")
+            # 并发形态（章/块并发、同实例多协程写）下同一行必须整行落过去，
+            # 不然两行日志会交错撕裂、事后没法 grep。锁只护一次 open+write，
+            # 不改变文件格式；不同任务是不同文件，天然无竞争。
+            lock = getattr(self, "_write_lock", None)
+            if lock is not None:
+                with lock:
+                    with self.log_file.open("a", encoding="utf-8") as f:
+                        f.write(line)
+            else:
+                with self.log_file.open("a", encoding="utf-8") as f:
+                    f.write(line)
         except OSError:
             # 日志失败不该影响翻译本身
             self.log_file = None
@@ -107,8 +124,12 @@ class TranslationLogger:
         self._write("INFO", message)
 
     def chapter_start(self, index: int, title: str, attempt: int) -> None:
-        # 记下当前尝试次数，落盘的诊断文件用它区分同一章的多次尝试
-        self._attempt = attempt
+        # 记下当前尝试次数，落盘的诊断文件用它区分同一章的多次尝试。
+        # 按章节号分开记：并行章节各写各的条目，_dump 拼文件名时按 tag 反查。
+        attempts = getattr(self, "_attempts", None)
+        if attempts is None:
+            attempts = self._attempts = {}
+        attempts[index] = attempt
         self._write("INFO", f"===== 章节 {index} [{title}] 第 {attempt} 次尝试 =====")
 
     def chunks(self, index: int, chunk_stats: list[dict[str, int]]) -> None:
@@ -388,6 +409,26 @@ class TranslationLogger:
                     names.append(name)
         return names
 
+    def _chapter_attempt(self, tag: Union[int, str]) -> int:
+        """诊断文件名里 try{章级尝试} 的取值：按 tag 反查本实例记过的章节号
+
+        章节路径 tag 形如 ``ch{idx}``（dump_buffer / dump_chunk），目标是并行
+        章节互不串号——旧实现只有一个实例级 ``_attempt``，别的章一进来就把
+        它覆盖掉。查不到时回落 0（目录/图片阶段的中文 tag 不带章节号）。
+        """
+        attempts = getattr(self, "_attempts", None) or {}
+        index: Optional[int] = None
+        if isinstance(tag, int):
+            index = tag
+        elif isinstance(tag, str) and tag.startswith("ch"):
+            try:
+                index = int(tag[2:])
+            except ValueError:
+                index = None
+        if index is not None and index in attempts:
+            return attempts[index]
+        return getattr(self, "_attempt", 0)
+
     def _dump(
         self, tag: Union[int, str], kind: str, text: str, suffix: str
     ) -> Optional[Path]:
@@ -399,7 +440,7 @@ class TranslationLogger:
         """
         if not self.log_file:
             return None
-        attempt = getattr(self, "_attempt", 0)
+        attempt = self._chapter_attempt(tag)
         safe_tag = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(tag))
         dump = self.log_file.with_name(
             f"{self.log_file.stem}_{safe_tag}_try{attempt}_{kind}.{suffix}"
@@ -433,24 +474,40 @@ class TranslationLogger:
         self._write("DATA", json.dumps(payload, ensure_ascii=False))
 
 
-# 全局单例：工具函数（agent_tools）里拿不到 translator 实例，用模块级变量共享
+# 全局兜底 + 上下文优先：工具函数（agent_tools）里拿不到 translator 实例，
+# 长期靠模块级变量共享；章/块并发后同一进程里的多个协程任务必须各用各的
+# 日志器（ContextVar 随 asyncio Task 上下文走，互不覆盖）。未设上下文时
+# 回落全局变量，CLI 单任务路径与旧代码行为不变。
 _logger: Optional[TranslationLogger] = None
+_logger_ctx: ContextVar[Optional[TranslationLogger]] = ContextVar(
+    "auto_epub_logger", default=None
+)
 
 
 def get_logger() -> TranslationLogger:
-    """获取当前日志器，未初始化时返回一个不写文件的空壳"""
+    """获取当前上下文的日志器，未设时回落全局，未初始化时返回空壳"""
+    ctx_logger = _logger_ctx.get()
+    if ctx_logger is not None:
+        return ctx_logger
     global _logger
     if _logger is None:
         _logger = TranslationLogger.__new__(TranslationLogger)
         _logger.log_file = None
         _logger.console_level = _console_level
+        _logger._attempts = {}
+        _logger._write_lock = threading.Lock()
     return _logger
 
 
 def init_logger(
     book_name: str, console_level: Optional[Union[int, ConsoleLevel]] = None
 ) -> TranslationLogger:
-    """在一次翻译开始时初始化日志器；console_level 为 None 时用模块级默认"""
+    """在一次翻译开始时初始化日志器；console_level 为 None 时用模块级默认
+
+    同时写入全局兜底与当前上下文：本任务的协程（章/块并发）取到的是自己
+    上下文里的实例，别的任务的上下文不受影响。
+    """
     global _logger
     _logger = TranslationLogger(book_name, console_level=console_level)
+    _logger_ctx.set(_logger)
     return _logger

@@ -57,6 +57,9 @@ class JobPublic(BaseModel):
     status: str
     completed_chapters: int = 0
     total_chapters: int = 0
+    completed_chunks: int = 0
+    total_chunks: int = 0
+    concurrency: int = 1
     failed_chapters: List[str] = Field(default_factory=list)
     current_stage: Optional[str] = None
     current_chapter: Optional[int] = None
@@ -78,6 +81,7 @@ class BatchPublic(BaseModel):
     provider_id: Optional[str] = None
     provider_name: Optional[str] = None
     provider_model: Optional[str] = None
+    concurrency: int = 1
     jobs: List[JobPublic] = Field(default_factory=list)
 
 
@@ -87,6 +91,12 @@ class JobEventPublic(BaseModel):
     type: str
     ts: str
     payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EventHistoryPublic(BaseModel):
+    """事件历史增量轮询响应（`GET /api/jobs/{id}/events/history`）。"""
+
+    events: List[JobEventPublic] = Field(default_factory=list)
 
 
 class LogTailPublic(BaseModel):

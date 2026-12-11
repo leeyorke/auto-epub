@@ -77,6 +77,14 @@ def translate(
     quiet: Annotated[
         bool, Option("-q", "--quiet", help="只输出错误，静默其他所有输出")
     ] = False,
+    concurrency: Annotated[
+        int,
+        Option(
+            "--concurrency",
+            help="正文并发数：1=串行（默认，与旧行为一致）；>1 时章节/块并行翻译"
+            "（上限 16），越高越快越吃供应商额度，频繁被限流时调回 1 或 2",
+        ),
+    ] = 1,
 ) -> None:
     """
     翻译 EPUB 文件
@@ -98,6 +106,9 @@ def translate(
       # 显示诊断细节 / 只输出错误
       epub-translator book.epub -l zh -v
       epub-translator book.epub -l zh -q
+
+      # 并发翻译正文（默认串行；并发越高术语一致性越靠后波次收敛）
+      epub-translator book.epub -l zh --concurrency 3
     """
     if quiet and verbose:
         print("❌ 错误：-q/--quiet 与 -v/--verbose 不能同时使用")
@@ -134,6 +145,7 @@ def translate(
                 translate_images=translate_images,
                 translate_toc=translate_toc,
                 resume=resume,
+                concurrency=concurrency,
             )
         )
 
@@ -275,6 +287,17 @@ async def _run_web_servers(
 
         page_url = f"http://{host}:{port}"
         print(f"📚 Web 界面已就绪：{page_url}（API 在 {api_port} 端口，Ctrl-C 退出）")
+        if api_port != 6680:
+            # 两处端口都在构建期烘焙、运行时改不了：rewrites 的后端目标
+            # （AUTO_EPUB_API_URL 读于 build）与 SSE 直连基址
+            # （NEXT_PUBLIC_AUTO_EPUB_API_URL）。非默认端口启动时页面 REST
+            # 仍指构建时后端——要么用默认 6680，要么按下面重建前端。
+            print(
+                f"   ⚠️  API 端口非默认 6680：前端里的后端地址在构建期已烘焙"
+                f"（默认 6680），当前启动的配置下页面连不上 {api_port} 端口的后端。"
+                f"请以目标端口重建前端：AUTO_EPUB_API_URL=http://{host}:{api_port} "
+                f"NEXT_PUBLIC_AUTO_EPUB_API_URL=http://{host}:{api_port} pnpm --prefix web run build"
+            )
         if not no_open:
             webbrowser.open(page_url)
         await api_task

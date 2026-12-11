@@ -72,6 +72,18 @@ class EpubTranslator:
         return self.chunk_agent
 
     @staticmethod
+    def _clamp_concurrency(concurrency: int) -> int:
+        """把并发数钳到 [1, 16]：<1 当串行，>16 视为误配硬钳防烧额度。
+
+        非法类型（None / 写错的字符串）退回 1，宁慢勿失控。
+        """
+        try:
+            value = int(concurrency)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(16, value))
+
+    @staticmethod
     def _emit_progress(
         callback: Optional[ProgressCallback], event_type: str, **payload
     ) -> None:
@@ -93,6 +105,7 @@ class EpubTranslator:
         console_level: Optional[Union[int, ConsoleLevel]] = None,
         output_file: Optional[str] = None,
         progress_callback: Optional[ProgressCallback] = None,
+        concurrency: int = 1,
     ) -> str:
         """
         翻译整个 EPUB 文件
@@ -108,6 +121,10 @@ class EpubTranslator:
                 `{stem}({语言}).epub`；Web 任务用它把译本收口到统一 outputs 目录）
             progress_callback: 可选进度回调（WebUI 用，CLI 不传）；每块每次尝试、
                 每章起止、目录/图片阶段切换与收尾各发一条事件，回调异常不影响翻译
+            concurrency: 正文并发数（在飞请求上限），默认 1 = 全串行，与旧
+                行为逐字节一致；>1 时 pending 章节并行、章内按波分块，上限
+                硬钳 16。仅影响块级路径，目录/图片阶段仍串行单次 run。
+                并发时接力包按降级规则走纯原文接缝（见 build_carryover）
 
         Returns:
             输出文件路径
@@ -192,6 +209,32 @@ class EpubTranslator:
         pending = self._pending_chapters(ctx, progress)
         if not pending:
             self.logger.console("所有章节均已翻译，直接生成文件")
+
+        concurrency = self._clamp_concurrency(concurrency)
+        # 全书共享信号量：在飞请求数（块×章叠加后的总量）的硬上限。
+        # 串行路径不创建它，调度与旧版逐字节一致。
+        semaphore = asyncio.Semaphore(concurrency) if concurrency > 1 else None
+
+        # 开跑前只读预扫描待翻章节的块数（切分确定性纯函数，计数必与正式
+        # prepare_chapter 一致，见 EpubContext.count_chunks）：进度分母
+        # 前置到 job_started，单章多块的书不再恒显示 0%。只在有人听进度时
+        # 预扫，CLI 串行路径不多花这一遍。失败章记 0 照常进主流程，预扫
+        # 本身抛错只留一行日志、绝不中断翻译（分母退化为 0 回落章口径）。
+        chapter_chunk_totals: dict[str, int] = {}
+        total_pending_chunks = 0
+        if progress_callback is not None:
+            for index, _chapter in pending:
+                try:
+                    count = ctx.count_chunks(index)
+                except Exception as e:
+                    count = 0
+                    self.logger.info(
+                        f"章节 {index} 预扫描块数失败（进度分母按 0 计）: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                chapter_chunk_totals[str(index)] = count
+                total_pending_chunks += count
+
         self._emit_progress(
             progress_callback,
             "job_started",
@@ -199,9 +242,11 @@ class EpubTranslator:
             source_lang=source_lang,
             target_lang=target_language,
             pending_chapters=len(pending),
+            total_chunks=total_pending_chunks,
+            chapter_chunk_totals=chapter_chunk_totals,
         )
 
-        for position, (index, chapter) in enumerate(pending, 1):
+        async def _run_pending(position: int, index: int, chapter) -> None:
             title = chapter.get_name() or chapter.get_id()
             self.logger.console(f"[{position}/{len(pending)}] 章节 {index}: {title}")
             self._emit_progress(
@@ -213,10 +258,29 @@ class EpubTranslator:
                 pending_total=len(pending),
             )
             ok = await self._translate_chapter_with_retry(
-                ctx, chunk_agent, index, progress_callback
+                ctx,
+                chunk_agent,
+                index,
+                progress_callback,
+                concurrency=concurrency,
+                semaphore=semaphore,
             )
             if not ok:
                 self._mark_failed(ctx, chapter.get_id())  # type: ignore
+
+        if semaphore is not None and pending:
+            # 章级并发：每章一个任务，切分在各自任务启动时同步完成互不冲突；
+            # 总在飞仍由 semaphore 兜底。外层被取消时 gather 自动取消在飞
+            # 子任务，已过校验的块早已进块缓存（与串行取消语义一致）。
+            await asyncio.gather(
+                *[
+                    _run_pending(position, index, chapter)
+                    for position, (index, chapter) in enumerate(pending, 1)
+                ]
+            )
+        else:
+            for position, (index, chapter) in enumerate(pending, 1):
+                await _run_pending(position, index, chapter)
 
         # 8. 目录翻译
         if translate_toc:
@@ -304,6 +368,8 @@ class EpubTranslator:
         chunk_agent: Agent[None, str],
         chapter_index: int,
         progress_callback: Optional[ProgressCallback] = None,
+        concurrency: int = 1,
+        semaphore: Optional[asyncio.Semaphore] = None,
     ) -> bool:
         """逐块翻译一个章节并保存。返回是否完整保存
 
@@ -347,7 +413,13 @@ class EpubTranslator:
                     ctx.chunk_translations.get(chapter_index, {}).pop(index, None)
 
             passed, total = await translate_chapter_chunks(
-                chunk_agent, ctx, chapter_index, total, progress_callback
+                chunk_agent,
+                ctx,
+                chapter_index,
+                total,
+                progress_callback,
+                concurrency=concurrency,
+                semaphore=semaphore,
             )
             last_passed = passed
             ok, reason = finalize_chapter(ctx, chapter_index)

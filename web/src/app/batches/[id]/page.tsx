@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 
-import { ProgressBar } from "@/components/ProgressBar";
+import { ProgressBar, batchProgress, etaText } from "@/components/ProgressBar";
 import { StatusBadge, isActiveStatus, isTerminalStatus } from "@/components/StatusBadge";
 import { api } from "@/lib/api";
 import { useJobEvents } from "@/lib/useJobEvents";
@@ -19,13 +19,19 @@ function describeEvent(evt: JobEventPublic): string {
   switch (evt.type) {
     case "job_started":
       push("总章数", p.total_chapters);
-      push("待翻", p.pending_chapters);
+      push("待翻章", p.pending_chapters);
+      push("待翻块", p.total_chunks);
       push("源语言", p.source_lang);
       break;
     case "chapter_started":
       push("章节", p.index);
       push("标题", p.title);
       push("位置", `${String(p.position ?? "")}/${String(p.pending_total ?? "")}`);
+      break;
+    case "chunk_started":
+      push("章", p.chapter);
+      push("块", `${String(p.chunk ?? "")}/${String(p.total_chunks ?? "")}`);
+      push("第", `${String(p.attempt ?? "")}次尝试`);
       break;
     case "chunk_attempt":
       push("章", p.chapter);
@@ -61,16 +67,30 @@ function describeEvent(evt: JobEventPublic): string {
   return parts.join(" · ");
 }
 
-function stageText(job: JobPublic): string {
+function stageText(job: JobPublic, events: JobEventPublic[] = []): string {
   if (job.current_stage === "toc") return "翻译目录";
   if (job.current_stage === "images") return "翻译图片";
   if (job.current_stage === "done") return "已收尾";
   if (job.current_stage === "chapters" || job.current_chapter != null) {
+    // 当前尝试次数来自最近一条 chunk_started（任务行只有章/块没有尝试号）
+    let attempt: unknown = null;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const evt = events[i];
+      if (
+        evt.type === "chunk_started" &&
+        evt.payload.chapter === job.current_chapter &&
+        evt.payload.chunk === job.current_chunk
+      ) {
+        attempt = evt.payload.attempt;
+        break;
+      }
+    }
     const where = [
       job.current_title ? `第 ${job.current_chapter} 章 ${job.current_title}` : `第 ${job.current_chapter} 章`,
       job.current_chunk != null && job.current_total_chunks != null
         ? `块 ${job.current_chunk + 1}/${job.current_total_chunks}`
         : null,
+      attempt != null ? `第 ${String(attempt)} 次尝试` : null,
     ].filter(Boolean);
     return where.join(" · ") || "翻译正文";
   }
@@ -111,7 +131,10 @@ export default function BatchDetailPage() {
     [batch, selectedJobId],
   );
 
-  const { events, connected } = useJobEvents(selectedJobId, selectedJobId != null);
+  const { events, sseConnected, polling, closed, lastDataAt } = useJobEvents(
+    selectedJobId,
+    selectedJobId != null,
+  );
 
   useEffect(() => {
     if (!selectedJobId) {
@@ -163,8 +186,7 @@ export default function BatchDetailPage() {
   }
   if (!batch) return <p className="muted">加载中…</p>;
 
-  const totalChapters = batch.jobs.reduce((s, j) => s + j.total_chapters, 0);
-  const doneChapters = batch.jobs.reduce((s, j) => s + j.completed_chapters, 0);
+  const headerProgress = batchProgress(batch.jobs);
 
   return (
     <>
@@ -175,9 +197,17 @@ export default function BatchDetailPage() {
         {batch.jobs.length} 本
       </p>
       <div className="toolbar">
-        <ProgressBar completed={doneChapters} total={totalChapters} />
+        <ProgressBar
+          completed={headerProgress.completed}
+          total={headerProgress.total}
+          completedChunks={headerProgress.unit === "chunk" ? headerProgress.completed : undefined}
+          totalChunks={headerProgress.unit === "chunk" ? headerProgress.total : undefined}
+        />
         <span className="muted">
-          （按章节加权的批次进度；关闭此页面不会停止正在进行的翻译）
+          {headerProgress.note
+            ? `${headerProgress.note}；`
+            : "按各书块数加权的批次进度；"}
+          关闭此页面不会停止正在进行的翻译
         </span>
       </div>
       {error && <div className="error-box">{error}</div>}
@@ -203,9 +233,24 @@ export default function BatchDetailPage() {
           <dl className="kv">
             <dt>进度</dt>
             <dd>
-              <ProgressBar completed={job.completed_chapters} total={job.total_chapters} />
+              <ProgressBar
+                completed={job.completed_chapters}
+                total={job.total_chapters}
+                completedChunks={job.completed_chunks}
+                totalChunks={job.total_chunks}
+              />
               {"  "}
-              <span className="muted">{stageText(job)}</span>
+              <span className="muted">
+                {job.id === selectedJobId ? stageText(job, events) : stageText(job)}
+                {etaText(job) ? ` · ${etaText(job)}` : ""}
+                {` · 章节 ${job.completed_chapters}/${job.total_chapters}`}
+              </span>
+            </dd>
+            <dt>并发数</dt>
+            <dd>
+              {job.concurrency > 1
+                ? `${job.concurrency}（章节/块并行；术语一致性靠后波次收敛）`
+                : "1（串行，完全一致的旧行为）"}
             </dd>
             <dt>供应商</dt>
             <dd>
@@ -267,9 +312,16 @@ export default function BatchDetailPage() {
 
       <h2>实时进度{selectedJob ? `：${selectedJob.display_name}` : ""}</h2>
       <p className="muted">
-        {connected
-          ? "SSE 实时推送中（断线会自动补发）。"
-          : "SSE 未连接，当前通过轮询任务状态展示（事件流恢复后自动切换）。"}
+        {closed
+          ? "翻译已结束，事件流已关闭。"
+          : sseConnected
+            ? "实时推送中（SSE）；同时每 3 秒轮询兜底，断线会自动补发。"
+            : polling
+              ? "轮询兜底中（约 3 秒延迟），SSE 正在重连。"
+              : "连接中断，正在重试…"}
+        {lastDataAt
+          ? ` 最近更新于 ${new Date(lastDataAt).toLocaleTimeString()}。`
+          : ""}
       </p>
       <div className="event-box">
         {events.length === 0 ? (

@@ -4,19 +4,19 @@
 
 | 文件名 | 说明 | 主要内容 |
 |--------|------|----------|
-| **auto_epub/chunk_translator.py** | 块级翻译核心（**章节正文走这里，无工具**） | `translate_chapter_chunks` / `translate_one_chunk`、接力包 `build_carryover` / `build_chunk_prompt`、输出清理 `clean_model_html` / `split_terms_block` / `parse_terms_block`、块级校验 `validate_chunk` |
-| **auto_epub/agent_tools.py** | 目录/图片工具集 + 共享上下文 | `epub_toolset` (FunctionToolset)、`EpubContext`、10 个工具函数、标签计数辅助 `_count_tags` / `_missing_tag_names`、非工具函数 `finalize_chapter` / `finalize_epub` / `merge_glossary` / `collect_toc_titles` / `apply_toc_titles` / `sync_nav_documents` |
-| **auto_epub/translator.py** | 翻译编排器 | `EpubTranslator`：逐章循环、`_translate_chapter_with_retry`（章级重试）、`_run_agent`（目录/图片）、`_restore_cached_toc`、收尾写盘 |
+| **auto_epub/chunk_translator.py** | 块级翻译核心（**章节正文走这里，无工具**） | `translate_chapter_chunks`（串行/分波） / `translate_one_chunk`（信号量+`chunk_started`）、接力包 `build_carryover` / `build_chunk_prompt`（并发降级参数）、输出清理 `clean_model_html` / `split_terms_block` / `parse_terms_block`、块级校验 `validate_chunk` |
+| **auto_epub/agent_tools.py** | 目录/图片工具集 + 共享上下文 | `epub_toolset` (FunctionToolset)、`EpubContext`（`prepare_chapter` 切分 / `count_chunks` 只读预扫描）、10 个工具函数、标签计数辅助 `_count_tags` / `_missing_tag_names`、非工具函数 `finalize_chapter` / `finalize_epub` / `merge_glossary` / `collect_toc_titles` / `apply_toc_titles` / `sync_nav_documents` |
+| **auto_epub/translator.py** | 翻译编排器 | `EpubTranslator`：逐章循环（`concurrency` 并发调度+信号量、`_clamp_concurrency`）、`_translate_chapter_with_retry`（章级重试）、`_run_agent`（目录/图片）、`_restore_cached_toc`、收尾写盘 |
 | **auto_epub/epub_tools.py** | EPUB 底层工具 | `EpubTools` 静态类：语言检测、章节提取、递归分块 `_atomize`/`split_html_content`、token 计数、导航文档识别 `find_nav_documents`、标题替换 `apply_nav_labels` |
-| **auto_epub/logger.py** | 诊断日志 | `TranslationLogger` + 模块级单例 `get_logger()` / `init_logger()`，记录分块尺寸、**每块每次尝试一行**（`chunk_result`）、run 用量（`run_result`）、失败原因与被拒译文转储 |
+| **auto_epub/logger.py** | 诊断日志 | `TranslationLogger` + 模块级入口 `get_logger()` / `init_logger()`（ContextVar 优先、全局兜底，章尝试号按章分槽），记录分块尺寸、**每块每次尝试一行**（`chunk_result`）、run 用量（`run_result`）、失败原因与被拒译文转储 |
 | **auto_epub/cache_manager.py** | 缓存管理器 | `CacheManager`：进度/章节/**块**/图片的存取（默认目录 `~/.auto-epub/cache`），缓存键 = md5(文件绝对路径 + 目标语言)，块缓存按 md5(块原文) 内容寻址 |
 | **auto_epub/models.py** | 数据模型 | `TranslationProgress`（含 `toc_translated`、`toc_titles`）、`ChapterTranslation`、`ImageTranslationResult`、`TranslationResult` |
 | **auto_epub/client.py** | Agent 工厂 | `_build_model`（共享 Model/Provider/Settings）、`create_epub_agent`（带 toolset）、`create_chunk_agent`（**无工具**）、`create_translator` |
 | **auto_epub/cli.py** | 命令行接口 | Typer app：`translate`、`clear`（省略书籍路径时清空全部缓存）、`version` |
 | **auto_epub/config.py** | 配置加载 | 从 `.env` 加载 API 配置（base_url / api_key / model） |
-| **auto_epub/settings.py** | 常量配置 + 系统提示词 | `CHUNK_SYSTEM_PROMPT`（块级，无工具）、`AGENT_SYSTEM_PROMPT`（目录/图片）、应用数据目录（`APP_DIR`/`CACHE_DIR`/`LOG_DIR` 与旧目录迁移 `migrate_legacy_dir`）、token 限制、重试次数、接力包预算、标签比例阈值、功能开关、日志开关 |
+| **auto_epub/settings.py** | 常量配置 + 系统提示词 | `CHUNK_SYSTEM_PROMPT`（块级，无工具）、`AGENT_SYSTEM_PROMPT`（目录/图片）、应用数据目录（`APP_DIR`/`CACHE_DIR`/`LOG_DIR` 与旧目录迁移 `migrate_legacy_dir`）、token 限制、重试次数、接力包预算、标签比例阈值、功能开关、日志开关、Web 并发（`WEB_JOB_CONCURRENCY` 书级 1 / `WEB_CHUNK_CONCURRENCY` 块级默认 3） |
 | **auto_epub/concurrent_manager.py** | 并发控制器 | asyncio 并发 + 速率限制，**当前未被主流程使用** |
-| **auto_epub/web/** | WebUI 后端（FastAPI） | `app.py` 路由工厂（供应商/批量/SSE/下载，端口 6680）、`providers.py` 供应商档案存储（掩码+原子写）、`store.py` SQLite 任务库与事件、`worker.py` 单 worker 串行队列与取消、`uploads.py` 上传校验与内容哈希落盘、`schemas.py` API 契约 |
+| **auto_epub/web/** | WebUI 后端（FastAPI） | `app.py` 路由工厂（供应商/批量/SSE 直连+回环 CORS/history 轮询/下载，端口 6680）、`providers.py` 供应商档案存储（掩码+原子写）、`store.py` SQLite 任务库与事件（块进度列+原地迁移）、`worker.py` 单 worker 书级串行队列（书内并发透传）与取消、`uploads.py` 上传校验与内容哈希落盘、`schemas.py` API 契约 |
 | **web/** | WebUI 前端（Next.js） | App Router + TypeScript（端口 3496）：任务列表、新建批量、批次详情（SSE 实时进度+日志尾巴）、供应商设置；`src/lib/{api,types,useJobEvents}` 与后端 schemas 对照 |
 | **auto_epub/__init__.py** | 包初始化 | 导出主要类和函数，`__version__` |
 

@@ -154,6 +154,22 @@ class TestEpubContextState:
         assert ctx.record_attempt(1, 0) == 2
         assert ctx.attempts(1, 0) == 2
 
+    def test_count_chunks_matches_prepare_without_mutating_state(self):
+        """预扫描计数必须与正式切分一致，且只读不碰状态（块进度分母的地基）。"""
+        ctx = make_context()
+        counted = ctx.count_chunks(1)
+        # 只读：没切分进状态、没重置译文字典
+        assert ctx.chunk_count(1) == 0
+        assert 1 not in ctx.chunk_translations
+        assert counted == ctx.prepare_chapter(1)
+        assert counted >= 1
+
+    def test_count_chunks_empty_chapter_is_zero(self):
+        ctx = make_context()
+        ctx.chapters[0].content = b""
+        assert ctx.count_chunks(1) == 0
+        assert ctx.prepare_chapter(1) == 0
+
 
 # ---------------------------------------------------------------------------
 # merge_glossary（先出现的译名说了算）

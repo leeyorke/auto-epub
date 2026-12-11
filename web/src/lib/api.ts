@@ -72,9 +72,22 @@ export const api = {
   jobLog: (id: string, tail = 200) =>
     request<import("./types").LogTailPublic>(`/api/jobs/${id}/log?tail=${tail}`),
 
+  jobEventHistory: (id: string, after = 0, limit = 200) =>
+    request<import("./types").EventHistoryPublic>(
+      `/api/jobs/${id}/events/history?after=${after}&limit=${limit}`,
+    ),
+
   downloadUrl: (id: string) => `/api/jobs/${id}/download`,
 };
 
+// SSE 事件流基址：直连后端（6680）而非走 Next rewrites——代理对流式响应
+// 的缓冲会让事件憋到任务结束才一次性下发（见 docs/2026-12-11-feature-improve.md
+// P1 定案记录）。NEXT_PUBLIC_* 在构建期注入；缺省回落本机默认端口。自建的
+// 非默认 API 端口需在 build 前设 NEXT_PUBLIC_AUTO_EPUB_API_URL，否则事件
+// 面板自动回落历史轮询兜底（功能不丢，只是多 ~3 秒延迟）。
+const SSE_BASE_URL =
+  process.env.NEXT_PUBLIC_AUTO_EPUB_API_URL ?? "http://127.0.0.1:6680";
+
 export function jobEventsUrl(jobId: string, after = 0): string {
-  return `/api/jobs/${jobId}/events?after=${after}`;
+  return `${SSE_BASE_URL}/api/jobs/${jobId}/events?after=${after}`;
 }

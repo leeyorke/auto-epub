@@ -22,9 +22,14 @@ OUTPUTS_DIR = WEB_DIR / "outputs"
 # 单本上传上限（200MB）：整本 EPUB 常见几十 MB，留足余量同时防呆。属后端常量，
 # 不进设置页表单（见方案「安全与隐私」）。
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
-# Web worker 并发上限。写死 1：日志器是模块单例、多任务并行前置条件未满足
-# （见 docs/webui-feature.md「任务队列与状态机」），放开前必须先立项评审。
+# Web worker 书级并发上限。写死 1：多本书并行需先过日志线程传播与缓存临时名
+# 唯一化实测（见 docs/2026-12-11-feature-improve.md P3），本期只做「书内并发」
+# （块/章并发，见 WEB_CHUNK_CONCURRENCY），书与书之间仍全局串行。
 WEB_JOB_CONCURRENCY = 1
+# Web 新建任务的默认正文并发数（块/章并行在飞上限，见 EpubTranslator
+# 的 concurrency 参数）。表单可覆盖，1 = 全串行（与 CLI 默认一致）。
+# 默认 3：对聚合供应商的免费/低档模型是「明显变快又不易撞限流」的保守点。
+WEB_CHUNK_CONCURRENCY = 3
 
 
 def migrate_legacy_dir(legacy_name: str, target: Path) -> None:

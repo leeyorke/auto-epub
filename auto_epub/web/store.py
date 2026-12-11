@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS batches (
     provider_base_url TEXT,
     translate_toc INTEGER NOT NULL DEFAULT 1,
     translate_images INTEGER NOT NULL DEFAULT 0,
-    resume INTEGER NOT NULL DEFAULT 1
+    resume INTEGER NOT NULL DEFAULT 1,
+    concurrency INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS book_jobs (
     id TEXT PRIMARY KEY,
@@ -63,6 +64,9 @@ CREATE TABLE IF NOT EXISTS book_jobs (
     error TEXT,
     completed_chapters INTEGER NOT NULL DEFAULT 0,
     total_chapters INTEGER NOT NULL DEFAULT 0,
+    completed_chunks INTEGER NOT NULL DEFAULT 0,
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    concurrency INTEGER NOT NULL DEFAULT 1,
     failed_chapters TEXT NOT NULL DEFAULT '[]',
     current_stage TEXT,
     current_chapter INTEGER,
@@ -87,6 +91,20 @@ CREATE INDEX IF NOT EXISTS idx_jobs_active ON book_jobs(sha256, target_lang, sta
 """
 
 
+# 增量迁移：旧 jobs.db 缺的新列在这里补（ALTER ADD COLUMN 带默认值，
+# 既有行自动取默认值，历史任务与事件不丢、不重建表）。
+_ADDED_COLUMNS = {
+    "batches": {
+        "concurrency": "INTEGER NOT NULL DEFAULT 1",
+    },
+    "book_jobs": {
+        "completed_chunks": "INTEGER NOT NULL DEFAULT 0",
+        "total_chunks": "INTEGER NOT NULL DEFAULT 0",
+        "concurrency": "INTEGER NOT NULL DEFAULT 1",
+    },
+}
+
+
 class JobStore:
     """单连接 + 一把锁：本地单进程场景下最简单且足够（API 与 worker 同进程）。"""
 
@@ -99,7 +117,18 @@ class JobStore:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
+            self._migrate_columns()
             self._conn.commit()
+
+    def _migrate_columns(self) -> None:
+        """把 _ADDED_COLUMNS 里库里还没有的列补齐（表名/列名全是代码内常量）。"""
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {
+                row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")
+            }
+            for column, ddl in columns.items():
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -124,7 +153,8 @@ class JobStore:
             self._conn.execute(
                 "INSERT INTO batches (id, created_at, target_lang, provider_id,"
                 " provider_name, provider_model, provider_base_url, translate_toc,"
-                " translate_images, resume) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " translate_images, resume, concurrency)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     batch_id,
                     now,
@@ -136,6 +166,7 @@ class JobStore:
                     int(batch.get("translate_toc", True)),
                     int(batch.get("translate_images", False)),
                     int(batch.get("resume", True)),
+                    int(batch.get("concurrency") or 1),
                 ),
             )
             for job in jobs:
@@ -143,8 +174,8 @@ class JobStore:
                     "INSERT INTO book_jobs (id, batch_id, sha256, display_name,"
                     " stored_path, output_path, status, provider_id, provider_name,"
                     " provider_model, provider_base_url, target_lang, translate_toc,"
-                    " translate_images, resume, created_at)"
-                    " VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?)",
+                    " translate_images, resume, concurrency, created_at)"
+                    " VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?,?,?,?,?)",
                     (
                         job["id"],
                         batch_id,
@@ -160,6 +191,7 @@ class JobStore:
                         int(job.get("translate_toc", True)),
                         int(job.get("translate_images", False)),
                         int(job.get("resume", True)),
+                        int(job.get("concurrency") or 1),
                         now,
                     ),
                 )
@@ -239,6 +271,9 @@ class JobStore:
     _UPDATABLE = {
         "completed_chapters",
         "total_chapters",
+        "completed_chunks",
+        "total_chunks",
+        "concurrency",
         "failed_chapters",
         "current_stage",
         "current_chapter",
@@ -296,10 +331,20 @@ class JobStore:
             )
             self._conn.commit()
 
+    def increment_completed_chunks(self, job_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE book_jobs SET completed_chunks = completed_chunks + 1"
+                " WHERE id = ?",
+                (job_id,),
+            )
+            self._conn.commit()
+
     def reset_progress(self, job_id: str) -> None:
         with self._lock:
             self._conn.execute(
                 "UPDATE book_jobs SET completed_chapters = 0, total_chapters = 0,"
+                " completed_chunks = 0, total_chunks = 0,"
                 " failed_chapters = '[]', current_stage = NULL,"
                 " current_chapter = NULL, current_title = NULL,"
                 " current_chunk = NULL, current_total_chunks = NULL, error = NULL"

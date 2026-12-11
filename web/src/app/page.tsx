@@ -125,7 +125,12 @@ export default function HomePage() {
                   <StatusBadge status={job.status} />
                 </td>
                 <td>
-                  <ProgressBar completed={job.completed_chapters} total={job.total_chapters} />
+                  <ProgressBar
+                    completed={job.completed_chapters}
+                    total={job.total_chapters}
+                    completedChunks={job.completed_chunks}
+                    totalChunks={job.total_chunks}
+                  />
                 </td>
                 <td>{job.current_stage ?? "—"}</td>
                 <td>

@@ -206,11 +206,26 @@ def parse_terms_block(body: str, source: str) -> Dict[str, str]:
 # ---------- 接力包 ----------
 
 
-def build_carryover(ctx: EpubContext, chapter_index: int, chunk_index: int) -> str:
+def build_carryover(
+    ctx: EpubContext,
+    chapter_index: int,
+    chunk_index: int,
+    *,
+    parallel_context: bool = False,
+    glossary_snapshot: Optional[Dict[str, str]] = None,
+    wave_chunks: Optional[set] = None,
+) -> str:
     """拼出这一块的上下文接力包（块级 run 之间唯一的上下文通道）
 
     硬上限 CARRYOVER_MAX_TOKENS，超了按「接缝 > 术语 > 风格锚点」的优先级砍。
     这个包必须是常量级：一旦让它随块号增长，就又回到了被 400 撞墙的老路上。
+
+    并发路径（parallel_context=True，concurrency>1 的波次内）做冻结的降级：
+    同波次内上一块译文尚不可见时改带纯原文侧接缝（上一块原文尾 + 当前块
+    原文头，明示「仅供衔接、不要翻译」），绝不伪造译文尾；风格锚点缺首块
+    译文时只带原文份；术语取调用方传入的波次快照（glossary_snapshot），
+    波内新术语要到下一波才全章可见——这是并发唯一可感知的质量代价。
+    串行路径三个新参数全部不生效，构造结果与旧版逐字节一致。
     """
     chunks = ctx.chapter_chunks.get(chapter_index, [])
     stored = ctx.chunk_translations.get(chapter_index, {})
@@ -220,20 +235,30 @@ def build_carryover(ctx: EpubContext, chapter_index: int, chunk_index: int) -> s
 
     sections: List[str] = []  # 按优先级从高到低排列
 
-    # 1. 接缝：上一块的原文尾 + 译文尾，让语气和未完的句子接得上
+    # 1. 接缝：上一块的原文尾 + 译文尾，让语气和未完的句子接得上。
+    #    并发波内上一块正同时在翻、译文不可用：退化成纯原文侧接缝。
     if chunk_index > 0:
         prev_out = stored.get(chunk_index - 1, "")
-        if prev_out.strip():
+        prev_in_wave = wave_chunks is not None and (chunk_index - 1) in wave_chunks
+        if prev_out.strip() and not (parallel_context and prev_in_wave):
             prev_src = chunks[chunk_index - 1]
             sections.append(
                 "## 上一块的结尾（仅供衔接参考，**不要重复翻译这部分**）\n"
                 f"原文尾部：…{prev_src[-CARRYOVER_SEAM_CHARS:]}\n"
                 f"译文尾部：…{prev_out[-CARRYOVER_SEAM_CHARS:]}\n"
             )
+        elif parallel_context:
+            prev_src = chunks[chunk_index - 1]
+            sections.append(
+                "## 相邻原文（仅供衔接上下文，不要翻译）\n"
+                f"上一块原文尾部：…{prev_src[-CARRYOVER_SEAM_CHARS:]}\n"
+                f"当前块原文开头：…{source[:CARRYOVER_SEAM_CHARS]}\n"
+            )
 
     # 2. 术语：只带 key 真的出现在当前块原文里的条目。
     #    灌全表会让提示词随书变长，而且模型看不见的术语等于噪音。
-    terms = [(k, v) for k, v in ctx.glossary.items() if k and k in source]
+    glossary = glossary_snapshot if glossary_snapshot is not None else ctx.glossary
+    terms = [(k, v) for k, v in glossary.items() if k and k in source]
     terms.sort(key=lambda kv: len(kv[0]), reverse=True)
     if terms:
         pairs = "\n".join(f"- {k} → {v}" for k, v in terms[:_MAX_CARRYOVER_TERMS])
@@ -243,13 +268,22 @@ def build_carryover(ctx: EpubContext, chapter_index: int, chunk_index: int) -> s
             "这些名字前文已经出现过，直接用译名即可，不要再在后面括号里写原文。\n"
         )
 
-    # 3. 风格锚点：本章首块的原文/译文开头，防止长章节译到后面语气跑偏
-    if chunk_index >= 2 and stored.get(0, "").strip():
-        sections.append(
-            "## 本章开头的译法（保持同样的语气与用词习惯）\n"
-            f"原文：{chunks[0][:CARRYOVER_STYLE_CHARS]}…\n"
-            f"译文：{stored[0][:CARRYOVER_STYLE_CHARS]}…\n"
-        )
+    # 3. 风格锚点：本章首块的原文/译文开头，防止长章节译到后面语气跑偏。
+    #    并发第一波内首块译文未就绪时只带原文份并注明（仍是常量级）。
+    if chunk_index >= 2:
+        first_out = stored.get(0, "")
+        first_in_wave = wave_chunks is not None and 0 in wave_chunks
+        if first_out.strip() and not (parallel_context and first_in_wave):
+            sections.append(
+                "## 本章开头的译法（保持同样的语气与用词习惯）\n"
+                f"原文：{chunks[0][:CARRYOVER_STYLE_CHARS]}…\n"
+                f"译文：{first_out[:CARRYOVER_STYLE_CHARS]}…\n"
+            )
+        elif parallel_context:
+            sections.append(
+                "## 本章开头的原文（保持同样的语气与用词习惯）\n"
+                f"原文：{chunks[0][:CARRYOVER_STYLE_CHARS]}…\n"
+            )
 
     kept: List[str] = []
     budget = CARRYOVER_MAX_TOKENS
@@ -263,11 +297,26 @@ def build_carryover(ctx: EpubContext, chapter_index: int, chunk_index: int) -> s
 
 
 def build_chunk_prompt(
-    ctx: EpubContext, chapter_index: int, chunk_index: int, total: int, retry: bool
+    ctx: EpubContext,
+    chapter_index: int,
+    chunk_index: int,
+    total: int,
+    retry: bool,
+    *,
+    parallel_context: bool = False,
+    glossary_snapshot: Optional[Dict[str, str]] = None,
+    wave_chunks: Optional[set] = None,
 ) -> str:
-    """一块原文的完整用户提示词"""
+    """一块原文的完整用户提示词（并发参数只在波次路径为 True 时生效）"""
     source = ctx.chapter_chunks[chapter_index][chunk_index]
-    carryover = build_carryover(ctx, chapter_index, chunk_index)
+    carryover = build_carryover(
+        ctx,
+        chapter_index,
+        chunk_index,
+        parallel_context=parallel_context,
+        glossary_snapshot=glossary_snapshot,
+        wave_chunks=wave_chunks,
+    )
 
     retry_note = ""
     if retry:
@@ -361,12 +410,23 @@ async def translate_one_chunk(
     chunk_index: int,
     total: int,
     progress_callback: Optional[Callable[[ProgressEvent], None]] = None,
+    *,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    parallel_context: bool = False,
+    glossary_snapshot: Optional[Dict[str, str]] = None,
+    wave_chunks: Optional[set] = None,
 ) -> bool:
     """翻译一块，含缓存命中、透传、块级重试。返回这块是否通过校验
 
     `progress_callback` 与 `logger.chunk_result` 在同一时机调用（红线 9）：
     命中缓存、原样透传、供应商异常、校验失败、额度耗尽不发请求，每次尝试
     都发一条 `chunk_attempt` 事件。回调抛异常只记一行日志，绝不中断翻译。
+
+    每次真正调用模型前另发一条 `chunk_started`（界面据此显示「正在翻第几块
+    第几次尝试」，块间 20 秒等待不再像卡死）；缓存命中/透传/额度耗尽这些
+    不发请求的分支不发它。并发时 `semaphore` 只包住真正发请求的那一段：
+    在 `chunk_started` 发射处获取、结果回来立刻释放，排队不等额度，块内
+    每次重试各取一次。prompt 在取信号量之前已拼好（术语快照语义）。
     """
     logger = get_logger()
     source = ctx.chapter_chunks[chapter_index][chunk_index]
@@ -428,6 +488,26 @@ async def translate_one_chunk(
         except Exception as e:  # 观测通道不许拖死翻译（与 logger 写失败降级同口径）
             logger.info(f"进度回调失败（不影响翻译）: {type(e).__name__}: {e}")
 
+    def _emit_started() -> None:
+        # 真正发请求前的一声招呼：界面靠它显示「正在翻哪块、第几次尝试」。
+        # 只在下面的模型调用段发，零 API 分支（缓存/透传/额度耗尽）不发。
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(
+                ProgressEvent(
+                    type="chunk_started",
+                    payload={
+                        "chapter": chapter_index,
+                        "chunk": chunk_index,
+                        "total_chunks": total,
+                        "attempt": attempt,
+                    },
+                )
+            )
+        except Exception as e:  # 观测通道不许拖死翻译（与 _report 同口径）
+            logger.info(f"进度回调失败（不影响翻译）: {type(e).__name__}: {e}")
+
     # 1. 块级缓存（内容哈希寻址）：命中就完全不发 API。
     #    这是块级续译的全部机制——文件存在即进度，不必为每块写一次进度文件。
     if cacheable:
@@ -477,69 +557,100 @@ async def translate_one_chunk(
 
     while ctx.attempts(chapter_index, chunk_index) <= MAX_CHUNK_RETRIES:
         attempt = ctx.record_attempt(chapter_index, chunk_index)
+        # prompt 必须在取信号量之前拼好：波次内的块在首个 await 前就已拼完，
+        # 术语/接缝取的是同一波次快照，不会被先完成的那块半路改写
         prompt = build_chunk_prompt(
-            ctx, chapter_index, chunk_index, total, retry=attempt > 1
+            ctx,
+            chapter_index,
+            chunk_index,
+            total,
+            retry=attempt > 1,
+            parallel_context=parallel_context,
+            glossary_snapshot=glossary_snapshot,
+            wave_chunks=wave_chunks,
         )
 
-        try:
-            # 流式 vs 非流式的取舍见 settings.STREAMING 注释：step_plan 上流式
-            # 更易诱发推理跑飞（同块内容非流式尚有收敛样本、流式五次全部
-            # 烧满预算零正文），当前默认非流式——TIMEOUT=360 的总量口径覆盖
-            # 实测最长正常请求（200+ 秒）。
-            if STREAMING:
-                # 流式的超时语义是「等响应头 / 相邻 delta 的沉默 > TIMEOUT」，
-                # 不是整请求总量；delta 逐个消费只为保活，全文以 get_output 为准。
-                async with agent.run_stream(
-                    prompt, usage_limits=UsageLimits(request_limit=2)
-                ) as streamed:
-                    async for _delta in streamed.stream_text(delta=True):
-                        pass
-                    raw = (await streamed.get_output()) or ""
-                    result = streamed
-            else:
-                run_result = await agent.run(
-                    prompt, usage_limits=UsageLimits(request_limit=2)
-                )
-                raw = run_result.output
-                result = run_result
-        except asyncio.CancelledError:
-            # 任务被取消（Web worker 的 cancel）：必须穿透出去终结整本书。
-            # 若落进下面的宽泛 except，这里会被记成一次普通失败然后继续重试，
-            # 取消就会被整块吞掉——已通过校验的块早已进块缓存，直接抛不丢进度。
-            _report(
-                chapter_index,
-                chunk_index,
-                total,
-                attempt,
-                _stats("", ok=False, reason="任务已取消"),
-            )
-            raise
-        except Exception as e:
-            _report(
-                chapter_index,
-                chunk_index,
-                total,
-                attempt,
-                _stats("", ok=False, reason=f"{type(e).__name__}: {e}"),
-            )
-            # 供应商侧不可控失败（推理跑飞、内容审查等）：重试同一块大概率同样结果，
-            # 直接保留原文算完成，避免把整章预算烧在同一块上。
-            if isinstance(e, UnexpectedModelBehavior):
-                stored[chunk_index] = source
+        # 全书共享信号量只包住真正发请求的一段（在飞请求硬上限，见
+        # EpubTranslator.translate_epub 的 concurrency）：排队等额度不算在飞，
+        # 每块每次尝试各取一次，与「每块每次尝试留一行」（红线 9）一一对应。
+        acquired = False
+        if semaphore is not None:
+            try:
+                await semaphore.acquire()
+            except asyncio.CancelledError:
                 _report(
                     chapter_index,
                     chunk_index,
                     total,
                     attempt,
-                    _stats(
-                        source,
-                        ok=True,
-                        passthrough=True,
-                        reason="供应商不可控，保留原文",
-                    ),
+                    _stats("", ok=False, reason="任务已取消"),
                 )
-                return True
-            continue
+                raise
+            acquired = True
+        try:
+            _emit_started()
+            try:
+                # 流式 vs 非流式的取舍见 settings.STREAMING 注释：step_plan 上流式
+                # 更易诱发推理跑飞（同块内容非流式尚有收敛样本、流式五次全部
+                # 烧满预算零正文），当前默认非流式——TIMEOUT=360 的总量口径覆盖
+                # 实测最长正常请求（200+ 秒）。
+                if STREAMING:
+                    # 流式的超时语义是「等响应头 / 相邻 delta 的沉默 > TIMEOUT」，
+                    # 不是整请求总量；delta 逐个消费只为保活，全文以 get_output 为准。
+                    async with agent.run_stream(
+                        prompt, usage_limits=UsageLimits(request_limit=2)
+                    ) as streamed:
+                        async for _delta in streamed.stream_text(delta=True):
+                            pass
+                        raw = (await streamed.get_output()) or ""
+                        result = streamed
+                else:
+                    run_result = await agent.run(
+                        prompt, usage_limits=UsageLimits(request_limit=2)
+                    )
+                    raw = run_result.output
+                    result = run_result
+            except asyncio.CancelledError:
+                # 任务被取消（Web worker 的 cancel）：必须穿透出去终结整本书。
+                # 若落进下面的宽泛 except，这里会被记成一次普通失败然后继续重试，
+                # 取消就会被整块吞掉——已通过校验的块早已进块缓存，直接抛不丢进度。
+                _report(
+                    chapter_index,
+                    chunk_index,
+                    total,
+                    attempt,
+                    _stats("", ok=False, reason="任务已取消"),
+                )
+                raise
+            except Exception as e:
+                _report(
+                    chapter_index,
+                    chunk_index,
+                    total,
+                    attempt,
+                    _stats("", ok=False, reason=f"{type(e).__name__}: {e}"),
+                )
+                # 供应商侧不可控失败（推理跑飞、内容审查等）：重试同一块大概率同样结果，
+                # 直接保留原文算完成，避免把整章预算烧在同一块上。
+                if isinstance(e, UnexpectedModelBehavior):
+                    stored[chunk_index] = source
+                    _report(
+                        chapter_index,
+                        chunk_index,
+                        total,
+                        attempt,
+                        _stats(
+                            source,
+                            ok=True,
+                            passthrough=True,
+                            reason="供应商不可控，保留原文",
+                        ),
+                    )
+                    return True
+                continue
+        finally:
+            if acquired:
+                semaphore.release()  # type: ignore[union-attr]
         # 先剥壳（围栏 / 前言），再摘术语块，剩下的才是要写进书里的正文
         translated, terms_body = split_terms_block(clean_model_html(raw, source))
         terms = parse_terms_block(terms_body, source)
@@ -594,22 +705,72 @@ async def translate_chapter_chunks(
     chapter_index: int,
     total: int,
     progress_callback: Optional[Callable[[ProgressEvent], None]] = None,
+    concurrency: int = 1,
+    semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Tuple[int, int]:
-    """按块号顺序翻译整章。返回 (通过校验的块数, 总块数)
+    """翻译整章。返回 (通过校验的块数, 总块数)
 
-    顺序而不并发：接力包要用上一块的译文，而且 EpubContext 现在没有并发写保护。
+    concurrency<=1（默认，CLI 行为）：按块号顺序逐块串行——接力包能带上上一
+    块真实译文接缝，与旧版逐字节一致。
+
+    concurrency>1：按块号分波，每波至多 concurrency 块同时发起，收齐再进
+    下一波。波内块互不可见译文接缝，由 build_carryover 的 parallel_context
+    降级规则兜住（纯原文接缝 + 波次术语快照）；与章级并发叠加时总在飞数
+    仍由全书共享 semaphore 兜底（波次是「同时发起」策略，信号量是硬上限）。
+    块结果按块号写入 chunk_translations、拼装从不依赖完成顺序（红线 2）。
     """
     logger = get_logger()
     passed = 0
-    for chunk_index in range(total):
-        if ctx.chunk_translations.get(chapter_index, {}).get(chunk_index, "").strip():
-            # 已有译文（同一章内不该出现，防御性跳过）
-            passed += 1
-            continue
-        if await translate_one_chunk(
-            agent, ctx, chapter_index, chunk_index, total, progress_callback
-        ):
-            passed += 1
+
+    if concurrency <= 1:
+        for chunk_index in range(total):
+            if (
+                ctx.chunk_translations.get(chapter_index, {})
+                .get(chunk_index, "")
+                .strip()
+            ):
+                # 已有译文（同一章内不该出现，防御性跳过）
+                passed += 1
+                continue
+            if await translate_one_chunk(
+                agent, ctx, chapter_index, chunk_index, total, progress_callback
+            ):
+                passed += 1
+    else:
+        pending = []
+        for chunk_index in range(total):
+            if (
+                ctx.chunk_translations.get(chapter_index, {})
+                .get(chunk_index, "")
+                .strip()
+            ):
+                passed += 1
+                continue
+            pending.append(chunk_index)
+        for start in range(0, len(pending), concurrency):
+            wave = pending[start : start + concurrency]
+            # 波次开始时刻的术语快照：波内各块在首个 await 前已拼完 prompt，
+            # 新术语要到下一波才全章可见（并发质量取舍，见方案改进三）
+            snapshot = dict(ctx.glossary)
+            wave_set = set(wave)
+            results = await asyncio.gather(
+                *[
+                    translate_one_chunk(
+                        agent,
+                        ctx,
+                        chapter_index,
+                        chunk_index,
+                        total,
+                        progress_callback,
+                        semaphore=semaphore,
+                        parallel_context=True,
+                        glossary_snapshot=snapshot,
+                        wave_chunks=wave_set,
+                    )
+                    for chunk_index in wave
+                ]
+            )
+            passed += sum(1 for ok in results if ok)
 
     if passed < total:
         logger.info(f"章节 {chapter_index} 有 {total - passed}/{total} 块未通过校验")

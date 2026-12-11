@@ -497,6 +497,63 @@ class TestLoggerStaticMethods:
         assert "输出=50" in usage_str
 
 
+class TestContextLoggerIsolation:
+    """章/块并发的地基：每个任务上下文取到自己的日志器，章级尝试号按章分槽。"""
+
+    def test_concurrent_tasks_get_their_own_logger(self):
+        import asyncio
+
+        async def make(book):
+            logger = init_logger(book)
+            await asyncio.sleep(0)  # 让出执行权后再取，验证没被别的任务覆盖
+            return logger, get_logger()
+
+        with patch("auto_epub.logger.LOG_TO_FILE", False):
+            (a, ga), (b, gb) = asyncio.run(_gather_two(make))
+        assert ga is a
+        assert gb is b
+        assert a is not b
+
+    def test_parallel_chapter_attempts_do_not_cross(self, tmp_path):
+        logger = TranslationLogger.__new__(TranslationLogger)
+        logger.log_file = tmp_path / "book_20260101_000000.log"
+        logger.console_level = ConsoleLevel.QUIET
+
+        logger.chapter_start(1, "第一章", 1)
+        logger.chapter_start(2, "第二章", 3)
+        logger.dump_chunk(1, 0, 1, "chunk-one")
+        logger.dump_chunk(2, 0, 1, "chunk-two")
+
+        names = {p.name for p in tmp_path.glob("*chunk0_a1.html")}
+        assert any("_ch1_try1_" in n for n in names)
+        assert any("_ch2_try3_" in n for n in names)
+
+    def test_thread_inherits_context_logger_via_anyio(self):
+        """目录/图片阶段的同步工具在线程池里跑：上下文必须传播过去（实测点）。"""
+        import asyncio
+
+        import auto_epub.logger as logger_module
+
+        anyio = pytest.importorskip("anyio")
+        previous = logger_module._logger_ctx.get()
+        with patch("auto_epub.logger.LOG_TO_FILE", False):
+            own = init_logger("book_thread")
+            try:
+
+                async def fetch_in_thread():
+                    return await anyio.to_thread.run_sync(lambda: get_logger())
+
+                assert asyncio.run(fetch_in_thread()) is own
+            finally:
+                logger_module._logger_ctx.set(previous)
+
+
+async def _gather_two(make):
+    import asyncio
+
+    return await asyncio.gather(make("bookA"), make("bookB"))
+
+
 class TestLoggerIntegration:
     """Integration tests for logger functionality."""
 
